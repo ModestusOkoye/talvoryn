@@ -20,3 +20,12 @@ test('incomplete supply does not erase verified October totals',()=>{
  assert.equal(repaired.months.find(r=>r.month==='2026-10').burn,31);
  assert.equal(repaired.months.find(r=>r.month==='2026-10').mint,93);
 });
+
+test('one successful whale batch never skips the other',async()=>{
+ const {shouldThrottleJob}=await import('../../worker/production.mjs');
+ const now=Date.parse('2026-12-03T15:27:00Z');
+ const last={lastSuccess:'2026-12-03T15:17:00Z',cron:'17 */3 * * *'};
+ assert.equal(shouldThrottleJob(last,'whales','27 */3 * * *',now),false);
+ assert.equal(shouldThrottleJob(last,'whales','17 */3 * * *',now),true);
+ assert.equal(shouldThrottleJob(last,'markets','7 * * * *',now),true);
+});
