@@ -3,6 +3,11 @@ name: Verify recent NEAR daily supply (staging)
 # Daily automatic UTC verification with downloadable evidence.
 # Production publication remains gated by the SUPPLY_AUTO_PUBLISH repository variable.
 on:
+  push:
+    branches:
+      - test/reconstruct-december-supply-20261203
+    paths:
+      - .github/workflows/verify-supply-recent.yml
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
@@ -41,7 +46,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$START" ] || [ -z "$END" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "START=2026-12-01" >> "$GITHUB_ENV"
+            echo "END=2026-12-03" >> "$GITHUB_ENV"
+          elif [ -z "$START" ] || [ -z "$END" ]; then
             echo "START=$(date -u -d 'yesterday' +%F)" >> "$GITHUB_ENV"
             echo "END=$(date -u +%F)" >> "$GITHUB_ENV"
           fi
@@ -89,7 +97,7 @@ jobs:
 
       - name: Publish verified days to Cloudflare D1 (only when explicitly enabled)
         id: publish
-        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ success() && github.event_name != 'push' && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
         env:
           OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
           TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
