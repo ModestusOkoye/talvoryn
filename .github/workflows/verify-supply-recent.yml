@@ -88,6 +88,7 @@ jobs:
           retention-days: 7
 
       - name: Publish verified days to Cloudflare D1 (only when explicitly enabled)
+        id: publish
         if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
         env:
           OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
@@ -101,7 +102,7 @@ jobs:
         run: echo "Archival tests passed; publication is gated until SUPPLY_AUTO_PUBLISH repository variable is enabled after live baseline review."
 
       - name: Diagnose Cloudflare access automatically after a failed publication
-        if: ${{ failure() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ failure() && steps.publish.outcome == 'failure' }}
         shell: bash
         run: |
           python - <<'PY'
@@ -125,7 +126,7 @@ jobs:
           with open("cloudflare-failure-diagnostic.json","w") as file:json.dump(output,file,indent=2)
           PY
       - name: Retain automatic Cloudflare failure diagnostics
-        if: ${{ failure() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ failure() && steps.publish.outcome == 'failure' }}
         uses: actions/upload-artifact@v4
         with:
           name: cloudflare-failure-diagnostic-${{ github.run_id }}

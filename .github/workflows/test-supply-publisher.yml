@@ -6,6 +6,11 @@ on:
     paths:
       - scripts/publish_verified_supply.py
       - scripts/test_publish_verified_supply.py
+      - scripts/refresh_supply.py
+      - scripts/test_supply_preflight.py
+      - scripts/prepare_november_supply_recovery.py
+      - .github/workflows/recover-november-supply.yml
+      - .github/workflows/verify-supply-recent.yml
       - scripts/triage_supply_failure.py
       - scripts/test_triage_supply_failure.py
       - worker/storage.mjs
@@ -28,7 +33,9 @@ jobs:
       - name: Compile publisher and tests
         run: python -m py_compile scripts/publish_verified_supply.py scripts/test_publish_verified_supply.py scripts/triage_supply_failure.py scripts/test_triage_supply_failure.py
       - name: Run offline safety tests (no Cloudflare credentials or network calls)
-        run: python scripts/test_publish_verified_supply.py
+        run: |
+          python scripts/test_publish_verified_supply.py
+          python scripts/test_supply_preflight.py
       - name: Run incident triage classifier tests (offline)
         run: python scripts/test_triage_supply_failure.py
       - uses: actions/setup-node@v4

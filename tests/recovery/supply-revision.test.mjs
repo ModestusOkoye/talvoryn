@@ -46,3 +46,28 @@ test('revision endpoint helper returns current pointer',async()=>{
   const f=fakeDb();
   assert.equal(await currentRevision(f.db,'supply-daily'),'a'.repeat(64));
 });
+
+test('Worker routes authenticated revision GET before the admin POST gate',async()=>{
+  const {default:worker}=await import('../../worker/production.mjs');
+  const f=fakeDb();const env={DB:f.db,OWNER_API_TOKEN:'synthetic-test-token'};
+  const url='https://test.invalid/api/admin/revision/supply-daily';
+  const headers={Authorization:'Bearer synthetic-test-token'};
+  const ok=await worker.fetch(new Request(url,{headers}),env);
+  assert.equal(ok.status,200);
+  assert.deepEqual(await ok.json(),{hash:'a'.repeat(64)});
+  assert.equal((await worker.fetch(new Request(url),env)).status,401);
+  assert.equal((await worker.fetch(new Request(url,{method:'POST',headers}),env)).status,405);
+});
+
+test('Worker surfaces only safe D1 failure categories on a guarded import',async()=>{
+  const {default:worker,supplyImportErrorKind}=await import('../../worker/production.mjs');
+  const f=fakeDb();f.db.batch=async()=>{throw new Error('D1_ERROR', {cause:new Error('SQLITE_FULL: raw query must stay private')})};
+  assert.equal(supplyImportErrorKind(new Error("exceeded D1's free tier daily row write limit")), 'd1_daily_limit');
+  const response=await worker.fetch(new Request('https://test.invalid/api/admin/import/supply-daily',{
+    method:'POST',headers:{Authorization:'Bearer synthetic-test-token','If-Match':'a'.repeat(64)},
+    body:JSON.stringify({daily:[]})
+  }),{DB:f.db,OWNER_API_TOKEN:'synthetic-test-token'});
+  assert.equal(response.status,503);
+  assert.deepEqual(await response.json(),{error:'Verified supply import failed',kind:'d1_storage_limit'});
+  assert.equal(f.revision(),'a'.repeat(64));
+});

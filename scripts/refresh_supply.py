@@ -44,7 +44,7 @@ def rpc(method,params):
 def block(h):return rpc('block',{'block_id':h})
 def missing_height(error):
  message=str(error).lower()
- return any(x in message for x in ('unknown_block','db_not_found','unknown block','block not found','block does not exist','not found','block height not found'))
+ return any(x in message for x in ('unknown_block','db_not_found','unknown block','block not found','block does not exist','block height not found'))
 def produced_at_or_before(height,limit=80):
  # Only used for numerical heights: a skipped height is not an epoch boundary.
  for distance in range(limit):
@@ -81,6 +81,23 @@ def boundary(day,head):
   guess=max(lo+1,min(hi,candidate))
  raise RuntimeError('UTC boundary unresolved')
 
+def finalized_epoch_probes(begin,last,length,head_height):
+ # Include the actual finalized head when a projected sample falls in the future.
+ stride=length-200
+ if stride<=0 or not 0<begin<=last<=head_height:
+  raise ValueError('Invalid finalized epoch probe bounds')
+ start=max(1,begin-2*stride)
+ projected=range(start,last+2*stride+1,stride)
+ return sorted({min(probe,head_height) for probe in projected})
+
+def epoch_successor(prev,head_height):
+ header=prev['header']
+ for candidate in range(header['height']+1,min(header['height']+50,head_height)+1):
+  try:return block(candidate)
+  except (ValueError,RuntimeError) as error:
+   if not missing_height(error):raise
+ raise RuntimeError(f"No finalized epoch successor after block {header['height']} (finalized head {head_height})")
+
 def export_csv(data):
  fields=['month','from','toExclusive','issuanceNEAR','burnedNEAR','supplyChangeNEAR','epochCount','startBlockHeight','endBlockHeight','startBlockHash','endBlockHash','source']
  with (OUT/'supply-monthly.csv').open('w',newline='')as f:
@@ -97,14 +114,10 @@ def collect(start='2026-10-01',end=None,workers=8):
  print('Resolving UTC period boundaries',flush=True)
  with concurrent.futures.ThreadPoolExecutor(3)as pool:bounds=dict(zip(dates,pool.map(lambda d:boundary(d,head),dates)))
  print('UTC boundaries verified',flush=True)
- config=rpc('EXPERIMENTAL_protocol_config',{'block_id':head['header']['hash']});length=config['epoch_length'];begin=bounds[start]['before']['height'];last=bounds[end]['after']['height'];stride=length-200;assert stride>0;probes=list(range(max(1,begin-2*stride),last+2*stride+1,stride))
+ config=rpc('EXPERIMENTAL_protocol_config',{'block_id':head['header']['hash']});length=config['epoch_length'];begin=bounds[start]['before']['height'];last=bounds[end]['after']['height'];head_height=head['header']['height'];probes=finalized_epoch_probes(begin,last,length,head_height)
  def event(probe):
   sample=produced_at_or_before(probe);prev=block(sample['header']['next_epoch_id'])
-  for d in range(1,51):
-   try:b=block(prev['header']['height']+d);break
-   except (ValueError,RuntimeError) as e:
-    if not missing_height(e):raise
-  else:raise RuntimeError('Missing epoch successor')
+  b=epoch_successor(prev,head_height)
   h=b['header'];p=prev['header'];assert h['prev_hash']==p['hash']and h['epoch_id']!=p['epoch_id']
   burnt=sum(int(c['balance_burnt'])for c in b['chunks']if c['height_included']==h['height']);mint=int(h['total_supply'])-int(p['total_supply'])+burnt;assert mint>=0
   return {'block':slim(b),'previousBlock':slim(prev),'boundaryBurnYocto':str(burnt),'mintedYocto':str(mint)}
@@ -117,16 +130,19 @@ def collect(start='2026-10-01',end=None,workers=8):
  for a,b in zip(events,events[1:]):assert b['block']['epoch_id']==a['previousBlock']['hash'],f'Epoch gap at {a["block"]["height"]} to {b["block"]["height"]}'
  assert int(events[0]['block']['timestamp_nanosec'])<=ns(start)
  assert int(events[-1]['block']['timestamp_nanosec'])>=ns(end),'Missing closing epoch coverage'
- paid=None
+ paid=None;paid_event=None
  if last>=latest['epoch_start_height']:
+  current_index=next((i for i,e in enumerate(events) if e['block']['height']==latest['epoch_start_height']),None)
+  assert current_index is not None and current_index>0,'Reward-map epoch not found in verified events'
+  paid_event=events[current_index-1]
   paid=sum(int(v)for v in latest['validator_reward_paid_prev_epoch'].values())
-  assert paid==int(events[-2]['mintedYocto']),'Reward-map cross-check failed'
+  assert paid==int(paid_event['mintedYocto']),'Reward-map cross-check failed'
  months=[]
  for a,b in zip(dates,dates[1:]):
   es=[e for e in events if ns(a)<=int(e['block']['timestamp_nanosec'])<ns(b)];mint=sum(int(e['mintedYocto'])for e in es);delta=int(bounds[b]['before']['total_supply'])-int(bounds[a]['before']['total_supply']);burn=mint-delta;assert burn>=0
   cv=lambda v:float(Decimal(v)/Decimal(10**24))
   months.append({'month':a[:7],'from':a,'toExclusive':b,'mint':cv(mint),'burn':cv(burn),'mintYocto':str(mint),'burnYocto':str(burn),'supplyChangeYocto':str(delta),'epochCount':len(es),'startBlock':bounds[a]['before'],'endBlock':bounds[b]['before']})
- data={'meta':{'retrievedAt':dt.datetime.now(UTC).isoformat(),'from':start,'toExclusive':end,'rpc':RPC,'method':'At each epoch start, issuance = block total_supply minus previous total_supply plus balance_burnt in newly included chunks. Period burns = collected issuance minus observed change in total supply. Burns are inferred, not a transaction-fee sum.','accountingSource':'https://github.com/near/nearcore/blob/9f88300a66a52872b9432dde3287d11e42831e91/core/primitives/src/block.rs','rewardCrossCheck':{'responseEpoch':latest['epoch_height'] if paid is not None else None,'paidAtBlock':events[-2]['block']['hash'] if paid is not None else None,'mintedYocto':str(paid) if paid is not None else None,'matched':True if paid is not None else None,'status':'not_applicable_historical_window' if paid is None else 'passed'},'finalisedHead':slim(head),'networkFeesCollected':False},'months':months,'boundaries':bounds,'issuanceEvents':events}
+ data={'meta':{'retrievedAt':dt.datetime.now(UTC).isoformat(),'from':start,'toExclusive':end,'rpc':RPC,'method':'At each epoch start, issuance = block total_supply minus previous total_supply plus balance_burnt in newly included chunks. Period burns = collected issuance minus observed change in total supply. Burns are inferred, not a transaction-fee sum.','accountingSource':'https://github.com/near/nearcore/blob/9f88300a66a52872b9432dde3287d11e42831e91/core/primitives/src/block.rs','rewardCrossCheck':{'responseEpoch':latest['epoch_height'] if paid is not None else None,'paidAtBlock':paid_event['block']['hash'] if paid_event is not None else None,'mintedYocto':str(paid) if paid is not None else None,'matched':True if paid is not None else None,'status':'not_applicable_historical_window' if paid is None else 'passed'},'finalisedHead':slim(head),'networkFeesCollected':False},'months':months,'boundaries':bounds,'issuanceEvents':events}
  (OUT/'supply-history.json').write_text(json.dumps(data,indent=2));export_csv(data)
  print(json.dumps({'months':[{k:m[k]for k in ['month','mint','burn','epochCount']}for m in months],'allChecksPassed':True},indent=2),flush=True);return data
 

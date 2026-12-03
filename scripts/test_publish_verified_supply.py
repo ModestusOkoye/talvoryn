@@ -67,6 +67,19 @@ class PublisherSafety(unittest.TestCase):
         merge(self.incoming, {today:self.new}, self.live)
         self.assertEqual(json.dumps(self.live,sort_keys=True),before)
 
+    def test_recovery_refuses_mismatched_adjacent_block(self):
+        previous = (dt.date.fromisoformat(today) - dt.timedelta(days=1)).isoformat()
+        live = {**self.live, "daily": [self.old, row(previous)]}
+        with self.assertRaisesRegex(SystemExit, "adjacent block hash mismatch"):
+            merge(self.incoming, {today: self.new}, live)
+
+    def test_read_only_mode_only_fetches_public_data(self):
+        env = p["main"].__globals__
+        mocked = unittest.mock.Mock(return_value=self.live)
+        with patch.dict(env, {"request": mocked, "validate": lambda: (self.incoming, {today: self.new})}):
+            p["main"](dry_run=True)
+        mocked.assert_called_once_with("/data/supply-daily.json")
+
 class RetrySafety(unittest.TestCase):
     def test_transient_get_recovers_after_two_failures(self):
         error = urllib.error.HTTPError("https://example.test", 503, "Unavailable", {}, None)
@@ -85,6 +98,19 @@ class RetrySafety(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 p["request"]("/api/admin/import/supply-daily", {"daily": []}, authorized=False)
             self.assertEqual(call.call_count, 1)
+
+    def test_reports_only_allowlisted_worker_error(self):
+        import io
+        for message, expected in (("Dataset changed during publication", "Dataset changed during publication"),
+                                  ("upstream confidential data", None)):
+            error = urllib.error.HTTPError("https://example.test", 409, "Conflict", {},
+                                           io.BytesIO(json.dumps({"error": message}).encode()))
+            with patch.object(p["urllib"].request, "urlopen", side_effect=error):
+                with self.assertRaises(SystemExit) as result:
+                    p["request"]("/api/admin/import/supply-daily", {})
+            details = json.loads(str(result.exception).split(": ", 1)[1])
+            self.assertEqual(details["workerError"], expected)
+            self.assertNotIn("confidential", str(result.exception))
 
     def test_get_403_not_retried(self):
         error = urllib.error.HTTPError("https://example.test", 403, "Forbidden", {}, None)
