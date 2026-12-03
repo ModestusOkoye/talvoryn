@@ -1,5 +1,10 @@
 name: Recover verified November 26–30 NEAR supply
 on:
+  push:
+    branches:
+      - fix/verified-supply-recovery-20261203
+    paths:
+      - .github/workflows/recover-november-supply.yml
   workflow_dispatch:
     inputs:
       publish:
