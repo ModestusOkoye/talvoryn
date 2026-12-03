@@ -10,3 +10,6 @@ The Nov 26–Dec 2 balance sample reported a decline of 53,000,000 NEAR for `bin
 The two transfer principals reconcile to the displayed balance decline. Do not double-count the transaction and receipt records, or count minor system receipts as principal. Neither transfer was a swap. The receiving accounts' beneficial ownership was not established by this trace, so this is not a verified exchange withdrawal, intra-entity reallocation, trade, or early-holder event. Safe card wording: **“Binance cold wallet moved 53M NEAR in two transfers.”** It belongs in activity; no buy/sell score.
 
 Source: NearBlocks public transaction and receipt API (retrieved 2026-12-03 UTC). This checks the largest balance change only, not full attribution of the 100-account cohort.
+
+## Attribution follow-up
+[ChainAlert’s Binance reserve tracker](https://app.chainalert.me/data/exchange-reserves/binance/) lists the 50M destination under Binance. This supports a likely internal transfer, not independently confirmed ownership. The 3M destination remains unverified. Do not convert either movement into a trade signal.
