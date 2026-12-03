@@ -1,0 +1,52 @@
+name: Backfill verified Talvoryn supply after D1 recovery
+on:
+  push:
+    branches:
+      - ops/talvoryn-verified-cutover-20261203
+    paths:
+      - .github/workflows/backfill-verified-cutover.yml
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: supply-recent-verification
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned verification evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/verified-supply
+          python -c 'import sys; sys.path.insert(0,"scripts"); from prepare_november_supply_recovery import ARTIFACTS; [print(d, v[0]) for d, v in ARTIFACTS.items()]' |
+          while read -r day id; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "/tmp/verified-supply/Talvoryn-NEAR-supply-2026-11-$day.zip"
+          done
+          python scripts/prepare_november_supply_recovery.py /tmp/verified-supply
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15725114361/zip" > /tmp/verified-supply/december.zip
+          python scripts/append_december_cutover.py /tmp/verified-supply/december.zip dist/data
+      - name: Test safeguards and compare with live data without writing
+        env:
+          TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
+        run: |
+          python scripts/test_publish_verified_supply.py
+          python scripts/publish_verified_supply.py --dry-run
+      - name: Append and verify published rows
+        if: ${{ vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        env:
+          OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
+          TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
+        run: python scripts/publish_verified_supply.py
+      - name: Refuse a publish request if production publishing is disabled
+        if: ${{ vars.SUPPLY_AUTO_PUBLISH != 'enabled' }}
+        run: |
+          echo "::error::SUPPLY_AUTO_PUBLISH is not enabled; no write attempted"
+          exit 1
