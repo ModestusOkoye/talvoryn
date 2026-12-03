@@ -1,10 +1,5 @@
 name: Recover verified November 26–30 NEAR supply
 on:
-  push:
-    branches:
-      - fix/verified-supply-recovery-20261203
-    paths:
-      - .github/workflows/recover-november-supply.yml
   workflow_dispatch:
     inputs:
       publish:
@@ -44,13 +39,13 @@ jobs:
           python scripts/test_publish_verified_supply.py
           python scripts/publish_verified_supply.py --dry-run
       - name: Append and verify published rows
-        if: ${{ (inputs.publish || (github.event_name == 'push' && github.event.head_commit.message == 'Run the revision-guarded November backfill once')) && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ inputs.publish && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
         env:
           OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
           TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
         run: python scripts/publish_verified_supply.py
       - name: Refuse a publish request if production publishing is disabled
-        if: ${{ (inputs.publish || (github.event_name == 'push' && github.event.head_commit.message == 'Run the revision-guarded November backfill once')) && vars.SUPPLY_AUTO_PUBLISH != 'enabled' }}
+        if: ${{ inputs.publish && vars.SUPPLY_AUTO_PUBLISH != 'enabled' }}
         run: |
           echo "::error::SUPPLY_AUTO_PUBLISH is not enabled; no write attempted"
           exit 1

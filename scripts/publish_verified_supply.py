@@ -25,12 +25,20 @@ KNOWN_WORKER_ERRORS = {
     "Unauthorized", "Use POST", "Use GET", "If-Match revision required",
     "Dataset changed during publication", "Import too large", "Unknown import dataset",
     "Data request failed; inspect source health", "Durable storage is not connected",
+    "Verified supply import failed",
 }
+
+KNOWN_IMPORT_KINDS = {"d1_storage_limit", "d1_daily_limit", "d1_busy_or_timeout",
+                      "d1_error", "unexpected_import_error"}
 
 def worker_error(error):
     try:
-        message = json.loads(error.read(2048)).get("error")
-        return message if isinstance(message, str) and message in KNOWN_WORKER_ERRORS else None
+        body = json.loads(error.read(2048))
+        message = body.get("error")
+        if not isinstance(message, str) or message not in KNOWN_WORKER_ERRORS:
+            return None
+        kind = body.get("kind")
+        return message + " (" + kind + ")" if isinstance(kind, str) and kind in KNOWN_IMPORT_KINDS else message
     except (AttributeError, OSError, ValueError):
         return None
 

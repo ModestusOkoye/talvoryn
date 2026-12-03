@@ -11,6 +11,14 @@ const DAY=86400000,START='2026-04-01',iso=t=>new Date(t).toISOString().slice(0,1
 const endpoints={volume:'https://api.llama.fi/summary/dexs/near-intents?excludeTotalDataChart=false&excludeTotalDataChartBreakdown=true',fees:'https://api.llama.fi/summary/fees/near-intents?dataType=dailyFees',revenue:'https://api.llama.fi/summary/fees/near-intents?dataType=dailyRevenue'};
 const publicFiles=new Set(['performance','supply-history','supply-daily','research-models','near-raw','btc-raw','eth-raw','economic-catalysts','catalysts','catalyst-explanations','altcoin-total','integrators-data','supply-head']);
 const reply=(data,code=200)=>new Response(JSON.stringify(data),{status:code,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'*'}});
+export function supplyImportErrorKind(error){
+ const message=[error?.message,error?.cause?.message].filter(Boolean).join(' ');
+ if(/SQLITE_FULL|database or disk is full|(?:storage|database).*(?:size|capacity).*limit/i.test(message))return 'd1_storage_limit';
+ if(/daily row (?:read|write) limit/i.test(message))return 'd1_daily_limit';
+ if(/overload|timeout|timed out/i.test(message))return 'd1_busy_or_timeout';
+ if(/D1_ERROR|SQLITE|D1_EXEC_ERROR/i.test(message))return 'd1_error';
+ return 'unexpected_import_error';
+}
 export async function json(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:{Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,redirect:'manual',signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error('Upstream HTTP '+r.status+' at '+new URL(url).hostname);const d=await r.json();if(d.error)throw Error('Upstream returned an RPC error');return d}
 export function dailySeries(d,now=Date.now()){if(!Array.isArray(d.totalDataChart))throw Error('Missing daily series');const out={},end=iso(now);for(const [t,v] of d.totalDataChart){const day=iso(Number(t)*1000);if(day<START||day>=end)continue;if(!finite(v)||v<0||Object.hasOwn(out,day))throw Error('Invalid or duplicate daily observation');out[day]=v}if(!Object.keys(out).length)throw Error('Empty daily series');return out}
 async function activity(db){const prior=await read(db,'activity')||{},errors={};for(const [name,url] of Object.entries(endpoints)){try{const d=dailySeries(await json(url));prior[name]={daily:d,source:url,through:Object.keys(d).sort().at(-1),fetchedAt:new Date().toISOString()}}catch(e){errors[name]=e.message}}if(!Object.keys(prior).length)throw Error('No verified activity observations');await write(db,'activity',prior);return {through:Object.fromEntries(Object.entries(prior).map(([k,v])=>[k,v.through])),errors}}
@@ -158,7 +166,14 @@ if(u.pathname==='/api/admin/catalyst-review'){
 if(u.pathname==='/api/admin/refresh'){const job=u.searchParams.get('job');if(job&&!['whales','whales-2'].includes(job))return reply({error:'Unsupported manual job'},400);return reply(await runScheduled(env,job==='whales'?{cron:'17 */3 * * *',scheduledTime:Date.now()}:job==='whales-2'?{cron:'27 */3 * * *',scheduledTime:Date.now()}:{cron:'manual-test',scheduledTime:Date.now()}));}if(!u.pathname.startsWith('/api/admin/import/')||!new Set([...publicFiles,'buybacks','whales']).has(name))return reply({error:'Unknown import dataset'},404);const text=await req.text();if(new TextEncoder().encode(text).length>1900000)return reply({error:'Import too large'},413);const d=JSON.parse(text);if(name==='performance'&&(!Array.isArray(d.daily)||!Array.isArray(d.months)||!d.meta?.through))return reply({error:'Invalid performance shape'},400);if(name==='whales'&&!Array.isArray(d.roster))return reply({error:'Verified roster required'},400);if(name==='supply-daily'){
   const expected=req.headers.get('If-Match')?.replace(/^"|"$/g,'');
   if(!expected)return reply({error:'If-Match revision required'},428);
-  const result=await writeIfCurrent(env.DB,name,d,expected,d.meta?.through||d.through||null);
-  return result.conflict?reply({error:'Dataset changed during publication'},409):reply(result);
+  try{
+    const result=await writeIfCurrent(env.DB,name,d,expected,d.meta?.through||d.through||null);
+    return result.conflict?reply({error:'Dataset changed during publication'},409):reply(result);
+  }catch(error){
+    const kind=supplyImportErrorKind(error);
+    const ray=req.headers.get('CF-Ray');
+    console.error(JSON.stringify({event:'verified_supply_import_failed',kind,ray:/^[a-f0-9]+-[A-Z]+$/i.test(ray||'')?ray:null}));
+    return reply({error:'Verified supply import failed',kind},503);
+  }
 }
 return reply({hash:await write(env.DB,name,d,d.meta?.through||d.through||null)})}return reply({error:'Not found'},404)}catch(e){return reply({error:'Data request failed; inspect source health'},503)}}};
