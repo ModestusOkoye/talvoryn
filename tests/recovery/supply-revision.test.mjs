@@ -46,3 +46,15 @@ test('revision endpoint helper returns current pointer',async()=>{
   const f=fakeDb();
   assert.equal(await currentRevision(f.db,'supply-daily'),'a'.repeat(64));
 });
+
+test('Worker routes authenticated revision GET before the admin POST gate',async()=>{
+  const {default:worker}=await import('../../worker/production.mjs');
+  const f=fakeDb();const env={DB:f.db,OWNER_API_TOKEN:'synthetic-test-token'};
+  const url='https://test.invalid/api/admin/revision/supply-daily';
+  const headers={Authorization:'Bearer synthetic-test-token'};
+  const ok=await worker.fetch(new Request(url,{headers}),env);
+  assert.equal(ok.status,200);
+  assert.deepEqual(await ok.json(),{hash:'a'.repeat(64)});
+  assert.equal((await worker.fetch(new Request(url),env)).status,401);
+  assert.equal((await worker.fetch(new Request(url,{method:'POST',headers}),env)).status,405);
+});

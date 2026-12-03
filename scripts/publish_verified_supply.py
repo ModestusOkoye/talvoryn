@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Safely append blockchain-verified daily supply to the live D1 dataset."""
+import argparse
 import datetime as dt
 import json
 import os
@@ -20,6 +21,35 @@ def require(condition, message):
 
 RETRYABLE_READ_STATUSES = {429, 500, 502, 503, 504}
 MAX_READ_ATTEMPTS = 3
+KNOWN_WORKER_ERRORS = {
+    "Unauthorized", "Use POST", "Use GET", "If-Match revision required",
+    "Dataset changed during publication", "Import too large", "Unknown import dataset",
+    "Data request failed; inspect source health", "Durable storage is not connected",
+}
+
+def worker_error(error):
+    try:
+        message = json.loads(error.read(2048)).get("error")
+        return message if isinstance(message, str) and message in KNOWN_WORKER_ERRORS else None
+    except (AttributeError, OSError, ValueError):
+        return None
+
+def revision_comparison(confirmed, intended):
+    if not isinstance(confirmed, dict) or not isinstance(confirmed.get("daily"), list):
+        return {"shape": "unrecognized"}
+    if any(not isinstance(r, dict) or not isinstance(r.get("date"), str)
+           for r in confirmed["daily"]):
+        return {"shape": "invalid daily rows"}
+    actual = {r["date"]: r for r in confirmed["daily"]}
+    expected = {r["date"]: r for r in intended["daily"]}
+    return {
+        "missingDates": sorted(expected.keys() - actual.keys())[:8],
+        "extraDates": sorted(actual.keys() - expected.keys())[:8],
+        "differentDates": sorted(d for d in actual.keys() & expected.keys()
+                                 if actual[d] != expected[d])[:8],
+        "boundariesMatch": confirmed.get("boundaries") == intended.get("boundaries"),
+        "metaMatches": confirmed.get("meta") == intended.get("meta"),
+    }
 
 def request(path, data=None, authorized=False, expected_revision=None):
     """Retry only GET requests; never blindly replay a possibly committed POST."""
@@ -50,7 +80,10 @@ def request(path, data=None, authorized=False, expected_revision=None):
                 print("Transient read error; retry", attempt + 2, "of", attempts, "status", error.code, flush=True)
                 time.sleep(min(2 ** attempt, 4))
                 continue
+            details["workerError"] = worker_error(error) if error.fp is not None else None
             sys.exit("SAFE PUBLISH HTTP ERROR: " + json.dumps(details))
+        except (ValueError, UnicodeError):
+            sys.exit("SAFE PUBLISH RESPONSE ERROR: non-JSON " + method + " response at " + path)
         except (TimeoutError, urllib.error.URLError) as error:
             if method == "GET" and attempt + 1 < attempts:
                 print("Transient read transport failure; retry", attempt + 2, "of", attempts, flush=True)
@@ -103,6 +136,14 @@ def merge(incoming, rows, live):
         for field in ("mint", "burn"):
             if prior.get(field) is not None:
                 require(abs(float(prior[field]) - float(row[field])) < 1e-8, "existing amount differs: " + day + " " + field)
+    for day in rows:
+        previous = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        following = (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
+        for left, right in ((previous, day), (day, following)):
+            if left in updated and right in updated:
+                a, b = updated[left].get("endBlock"), updated[right].get("startBlock")
+                if a and b:
+                    require(a == b, "adjacent block hash mismatch: " + left + " / " + right)
     require(all(json.dumps(updated[d], sort_keys=True) == value for d, value in original_protected.items()), "historical rows changed")
     existing_boundaries = dict(live.get("boundaries") or {})
     for day, evidence in incoming["boundaries"].items():
@@ -113,7 +154,7 @@ def merge(incoming, rows, live):
     merged = dict(live)
     merged["daily"] = [updated[d] for d in sorted(updated)]
     merged["boundaries"] = existing_boundaries
-    merged["meta"] = {**live.get("meta", {}), "lastVerifiedMergeThrough": max(rows), "lastVerifiedMergeAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+    merged["meta"] = {**live.get("meta", {}), "lastVerifiedMergeThrough": max(max(rows), live.get("meta", {}).get("lastVerifiedMergeThrough") or ""), "lastVerifiedMergeAt": dt.datetime.now(dt.timezone.utc).isoformat()}
     return merged, new_days, original_protected
 
 def publish_or_confirm(merged, rows, protected, expected_revision):
@@ -124,8 +165,13 @@ def publish_or_confirm(merged, rows, protected, expected_revision):
                 "Cloudflare import did not return a hash; write outcome requires inspection")
     except SystemExit as error:
         print("Publication response failed; checking live dataset before stopping", flush=True)
+        message = str(error)
+        if message.startswith(("SAFE PUBLISH HTTP ERROR:", "SAFE PUBLISH TRANSPORT ERROR:",
+                               "SAFE PUBLISH RESPONSE ERROR:", "SAFE PUBLISH REFUSED:")):
+            print(message, flush=True)
         confirmed = request("/data/supply-daily.json")
         if confirmed != merged:
+            print("Readback comparison:", json.dumps(revision_comparison(confirmed, merged)), flush=True)
             sys.exit("SAFE PUBLISH REFUSED: ambiguous write outcome; live dataset does not exactly match intended payload; manual investigation required")
         print("Import response failed but complete intended dataset is already live", flush=True)
         result = {"hash": "confirmed-by-full-readback"}
@@ -142,11 +188,14 @@ def publish_or_confirm(merged, rows, protected, expected_revision):
                 "protected history changed: " + day)
     return result
 
-def main():
+def main(dry_run=False):
     incoming, rows = validate()
     live = request("/data/supply-daily.json")
     merged, new_days, protected = merge(incoming, rows, live)
     print("Checked", len(rows), "verified days;", len(new_days), "new days;", len(protected), "protected historical rows", flush=True)
+    if dry_run:
+        print("Read-only publication plan:", json.dumps({"datesToAppend": new_days, "protectedHistoricalRows": len(protected)}), flush=True)
+        return
     if not new_days:
         print("No new dates; no production write needed", flush=True)
         return
@@ -163,4 +212,6 @@ def main():
     print("Requested performance refresh", flush=True)
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Validate and compare with live data; never write.")
+    main(parser.parse_args().dry_run)

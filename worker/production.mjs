@@ -103,6 +103,11 @@ if(u.pathname==='/api/admin/catalyst-candidates'){
  const data=await read(env.DB,'catalyst-discovery');
  return reply(data||{pending:[],lastCheckedAt:null,sources:{}});
 }
+if(u.pathname==='/api/admin/revision/supply-daily'){
+  if(!env.OWNER_API_TOKEN||req.headers.get('Authorization')!=='Bearer '+env.OWNER_API_TOKEN)return reply({error:'Unauthorized'},401);
+  if(req.method!=='GET')return reply({error:'Use GET'},405);
+  return reply({hash:await currentRevision(env.DB,'supply-daily')});
+}
 if(req.method==='GET'&&u.pathname==='/data/source-status.json')return reply({mode:'dynamic',jobs:await health(env.DB),monthlySupply:(await read(env.DB,'supply-history'))?.meta,finalSupplyObservation:await read(env.DB,'supply-head')});if(req.method==='GET'&&(publicFiles.has(name)||u.pathname==='/api/whales'||u.pathname==='/api/catalysts')){const key=u.pathname==='/api/whales'?'whales':u.pathname==='/api/catalysts'?'economic-catalysts':name,d=await read(env.DB,key);return d?reply(d):reply({error:'Verified dataset unavailable',dataset:key},503)}if(req.method==='POST'&&u.pathname.replace(/\/$/,'')==='/api/admin/diagnose-whale-transfer'){if(!env.OWNER_API_TOKEN||req.headers.get('Authorization')!=='Bearer '+env.OWNER_API_TOKEN)return reply({error:'Unauthorized'},401);const prior=await read(env.DB,'whales');return reply({diagnosticVersion:2,...await diagnoseWhaleTransfer(prior,env.FASTNEAR_API_KEY)});}
 if(u.pathname.startsWith('/api/admin/')){if(!env.OWNER_API_TOKEN||req.headers.get('Authorization')!=='Bearer '+env.OWNER_API_TOKEN)return reply({error:'Unauthorized'},401);if(req.method!=='POST')return reply({error:'Use POST'},405);if(u.pathname==='/api/admin/whale-discovery-backfill'){
  const mode=u.searchParams.get('mode')||'status';
@@ -150,10 +155,6 @@ if(u.pathname==='/api/admin/catalyst-review'){
  return reply({id:decision.id,decision:decision.decision,stage:decision.record?.stage||null,reviewedAt:decision.reviewedAt});
 }
 
-if(u.pathname==='/api/admin/revision/supply-daily'){
-  if(req.method!=='GET')return reply({error:'Use GET'},405);
-  return reply({hash:await currentRevision(env.DB,'supply-daily')});
-}
 if(u.pathname==='/api/admin/refresh'){const job=u.searchParams.get('job');if(job&&!['whales','whales-2'].includes(job))return reply({error:'Unsupported manual job'},400);return reply(await runScheduled(env,job==='whales'?{cron:'17 */3 * * *',scheduledTime:Date.now()}:job==='whales-2'?{cron:'27 */3 * * *',scheduledTime:Date.now()}:{cron:'manual-test',scheduledTime:Date.now()}));}if(!u.pathname.startsWith('/api/admin/import/')||!new Set([...publicFiles,'buybacks','whales']).has(name))return reply({error:'Unknown import dataset'},404);const text=await req.text();if(new TextEncoder().encode(text).length>1900000)return reply({error:'Import too large'},413);const d=JSON.parse(text);if(name==='performance'&&(!Array.isArray(d.daily)||!Array.isArray(d.months)||!d.meta?.through))return reply({error:'Invalid performance shape'},400);if(name==='whales'&&!Array.isArray(d.roster))return reply({error:'Verified roster required'},400);if(name==='supply-daily'){
   const expected=req.headers.get('If-Match')?.replace(/^"|"$/g,'');
   if(!expected)return reply({error:'If-Match revision required'},428);
