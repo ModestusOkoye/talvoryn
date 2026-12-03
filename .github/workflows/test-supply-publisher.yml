@@ -14,6 +14,12 @@ on:
       - scripts/triage_supply_failure.py
       - scripts/test_triage_supply_failure.py
       - worker/storage.mjs
+      - worker/dataset-archive.mjs
+      - migrations/0002_dataset_archive.sql
+      - tests/recovery/dataset-archive.test.mjs
+      - tests/recovery/ingestion.test.mjs
+      - tests/recovery/whale-chart.test.mjs
+      - dist/whales.js
       - worker/production.mjs
       - tests/recovery/supply-revision.test.mjs
       - .github/workflows/test-supply-publisher.yml
@@ -44,4 +50,4 @@ jobs:
       - name: Verify Worker syntax and concurrent-write safeguards
         run: |
           node --check worker/production.mjs
-          node --test tests/recovery/supply-revision.test.mjs
+          node --test tests/recovery/*.test.mjs
