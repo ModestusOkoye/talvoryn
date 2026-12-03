@@ -43,3 +43,11 @@ After deployment, read `/api/health`, `/api/whales`, and the relevant Catalyst e
 `npm run test:core` covers chart/model logic, source validation, missing-value handling, storage reopen, duplicate writes and unauthorized mutation. `npm run test:scheduled:live` directly invokes the scheduled handler with real provider requests and a disk SQLite adapter. It proves source ingestion and local persistence, not deployment or a future Cron execution.
 
 If a source fails, consult `/api/health` after activation. Retry the affected job on the next scheduled check; pending buyback pages resume. Historical dataset versions remain available in D1. No automatic deletion of historical versions is configured; monitor database capacity before the free storage limit is reached.
+ 
+### Production D1 recovery (December 2026)
+
+The production Worker binding `DB` now points to `talvoryn-data-active`. Do not deploy with the former `talvoryn-data` binding: that database reached its 500 MB limit and remains intact as the historical revision archive. Resolve the active database ID from Cloudflare before deploying. Preserve all three Worker schedules and existing secrets.
+
+The cutover copied and compared all current datasets, job state, and whale-discovery state and candidates. The original snapshots were not deleted. The guarded backfill restored November 26–December 2 and verified exact readback. The daily dataset and Overview now agree on all 30 November days.
+
+The write path still stores full dataset revisions. A separate retention or archival change is needed before the active D1 instance approaches its capacity again. Reconcile archived history and preserve current revisions before changing any retention policy.
