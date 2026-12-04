@@ -56,13 +56,16 @@ def inspect_worker():
 
 def classify(step, logs, probes):
     sample = logs.lower()
+    if "missing closing epoch coverage" in sample:
+        return ("Closing epoch not verified",
+                "Keep publication blocked. Compare the last sampled epoch with the finalized head and retry verification without publishing.")
     if "403" in sample and ("forbidden" in sample or "http error" in sample):
-        if all(p.get("status") == 200 for p in probes):
+        if probes and all(p.get("status") == 200 for p in probes):
             return ("HTTP 403: request-specific access rejection",
                     "Public Worker probes succeeded. Compare the failing request's user-agent, URL, method and authorization. Do not disable security controls.")
         return ("HTTP 403: Worker access rejected",
                 "Check Cloudflare Access/WAF and the exact request path. Do not disable protections automatically.")
-    if "429" in sample or "rate limit" in sample:
+    if re.search(r"\b(?:http(?:\s+error)?(?:/\d(?:\.\d)?)?\s*[:=]?\s*429|(?:status(?:_code|\s+code)?|response\s+code)\s*[:=]?\s*429|429\s+too many requests|too many requests|rate limit (?:exceeded|reached|hit))\b", sample):
         return ("Rate limiting", "Respect Retry-After and retry only safe requests with bounded backoff.")
     if "401" in sample or "unauthorized" in sample or "owner_api_token" in sample:
         return ("Authentication or token configuration",
