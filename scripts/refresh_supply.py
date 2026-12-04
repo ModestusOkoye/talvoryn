@@ -129,7 +129,13 @@ def collect(start='2026-10-01',end=None,workers=8):
  events=sorted(byhash.values(),key=lambda e:e['block']['height'])
  for a,b in zip(events,events[1:]):assert b['block']['epoch_id']==a['previousBlock']['hash'],f'Epoch gap at {a["block"]["height"]} to {b["block"]["height"]}'
  assert int(events[0]['block']['timestamp_nanosec'])<=ns(start)
- assert int(events[-1]['block']['timestamp_nanosec'])>=ns(end),'Missing closing epoch coverage'
+ last_epoch=events[-1]['block']
+ def utc_timestamp(value):
+  return dt.datetime.fromtimestamp(int(value)//10**9,tz=UTC).isoformat()
+ print(json.dumps({'epochCoverage':{'requiredEndUtc':end+'T00:00:00+00:00',
+   'lastEpochHeight':last_epoch['height'],'lastEpochUtc':utc_timestamp(last_epoch['timestamp_nanosec']),
+   'finalizedHeadHeight':head_height,'finalizedHeadUtc':utc_timestamp(stamp(head))}}),flush=True)
+ assert int(last_epoch['timestamp_nanosec'])>=ns(end),'Missing closing epoch coverage'
  paid=None;paid_event=None
  if last>=latest['epoch_start_height']:
   current_index=next((i for i,e in enumerate(events) if e['block']['height']==latest['epoch_start_height']),None)
