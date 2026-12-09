@@ -1,12 +1,25 @@
 #!/usr/bin/env python3
 """Daily UTC supply accounting, backed by cached archival RPC block responses."""
-import argparse,concurrent.futures,datetime as dt,json
+import argparse,concurrent.futures,datetime as dt,json,time
 from decimal import Decimal
 import refresh_supply as s
 
+def collect_verified_window(start,end):
+ # Retry only the read-only evidence lookup. Other failures must stop immediately.
+ # A new attempt reads a new finalized head; no publication takes place here.
+ delays=(30,90)
+ for attempt in range(len(delays)+1):
+  try:
+   return s.collect(start,end,workers=2)
+  except s.MissingClosingEpochCoverage as error:
+   if attempt==len(delays):raise
+   wait=delays[attempt]
+   print(f'{error}; retrying read-only collection in {wait}s',flush=True)
+   time.sleep(wait)
+
 def collect(start='2026-04-01',end=None):
  end=end or dt.datetime.now(s.UTC).date().isoformat()
- h=s.collect(start,end,workers=2)
+ h=collect_verified_window(start,end)
  head=s.block(h['meta']['finalisedHead']['hash'])
  days=[];d=dt.date.fromisoformat(start)
  while d.isoformat()<=end:days.append(d.isoformat());d+=dt.timedelta(days=1)
