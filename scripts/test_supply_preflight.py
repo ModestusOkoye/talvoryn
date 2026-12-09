@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import refresh_supply as s
+import refresh_supply_daily as daily
 
 def fake_block(height):
     if height in (100,99):
@@ -35,3 +36,21 @@ with patch.object(s,'block',side_effect=RuntimeError('UNKNOWN_BLOCK')) as rpc:
     else:raise AssertionError('Expected missing successor')
     assert [c.args[0] for c in rpc.call_args_list]==[1649,1650]
 print('Offline skipped-height, bounded retry, and provider-error tests passed')
+
+window=('2026-12-03','2026-12-04')
+late=s.MissingClosingEpochCoverage('Missing closing epoch coverage')
+with patch.object(s,'collect',side_effect=[late,{'verified': True}]) as rpc, patch.object(daily.time,'sleep') as sleep:
+    assert daily.collect_verified_window(*window)=={'verified':True}
+    assert rpc.call_count==2 and sleep.call_args_list[0].args==(30,)
+with patch.object(s,'collect',side_effect=late) as rpc, patch.object(daily.time,'sleep') as sleep:
+    try:daily.collect_verified_window(*window)
+    except s.MissingClosingEpochCoverage:pass
+    else:raise AssertionError('Unverified closing epoch must not pass')
+    assert rpc.call_count==3 and [x.args for x in sleep.call_args_list]==[(30,),(90,)]
+for err in (AssertionError('Epoch gap'),AssertionError('Reward-map cross-check failed'),RuntimeError('HTTP 401')):
+    with patch.object(s,'collect',side_effect=err) as rpc, patch.object(daily.time,'sleep') as sleep:
+        try:daily.collect_verified_window(*window)
+        except (AssertionError,RuntimeError) as got:assert got is err
+        else:raise AssertionError('Unrelated verification failures must not pass')
+        assert rpc.call_count==1 and sleep.call_count==0
+print('Closing epoch retries are bounded, read-only and specific')

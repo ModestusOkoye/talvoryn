@@ -106,6 +106,9 @@ def export_csv(data):
    cv=lambda k:str(Decimal(m[k])/Decimal(10**24))
    w.writerow({'month':m['month'],'from':m['from'],'toExclusive':m['toExclusive'],'issuanceNEAR':cv('mintYocto'),'burnedNEAR':cv('burnYocto'),'supplyChangeNEAR':cv('supplyChangeYocto'),'epochCount':m['epochCount'],'startBlockHeight':m['startBlock']['height'],'endBlockHeight':m['endBlock']['height'],'startBlockHash':m['startBlock']['hash'],'endBlockHash':m['endBlock']['hash'],'source':RPC})
 
+class MissingClosingEpochCoverage(RuntimeError):
+ pass
+
 def collect(start='2026-10-01',end=None,workers=8):
  end=end or dt.datetime.now(UTC).date().isoformat();head=rpc('block',{'finality':'final'});latest=rpc('validators',{'latest':None});assert ns(end)<=stamp(head)
  dates={start,end};d=dt.date.fromisoformat(start).replace(day=1)
@@ -129,7 +132,12 @@ def collect(start='2026-10-01',end=None,workers=8):
  events=sorted(byhash.values(),key=lambda e:e['block']['height'])
  for a,b in zip(events,events[1:]):assert b['block']['epoch_id']==a['previousBlock']['hash'],f'Epoch gap at {a["block"]["height"]} to {b["block"]["height"]}'
  assert int(events[0]['block']['timestamp_nanosec'])<=ns(start)
- assert int(events[-1]['block']['timestamp_nanosec'])>=ns(end),'Missing closing epoch coverage'
+ closing=events[-1]['block']
+ if int(closing['timestamp_nanosec'])<ns(end):
+  raise MissingClosingEpochCoverage(
+   f'Missing closing epoch coverage for {end}: last epoch block '
+   f'{closing["height"]} ({closing["timestamp_nanosec"]} ns); finalized head {head_height}'
+  )
  paid=None;paid_event=None
  if last>=latest['epoch_start_height']:
   current_index=next((i for i,e in enumerate(events) if e['block']['height']==latest['epoch_start_height']),None)
