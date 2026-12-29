@@ -38,7 +38,9 @@ def request_interval():
  host=endpoint_host()
  # No-key Tatum gateway is documented at 5 requests per minute per IP.
  # Stay below that, count all attempts, and never rotate proxies or credentials.
- if host==PUBLIC_NEAR_HOST or (host=='near-mainnet.gateway.tatum.io' and not os.environ.get('TATUM_API_KEY')):return 15.5
+ # Deprecated NEAR.org archival has a stricter 10/10-minute final limit.
+ if host==PUBLIC_NEAR_HOST:return 61.5
+ if host=='near-mainnet.gateway.tatum.io' and not os.environ.get('TATUM_API_KEY'):return 15.5
  return 1.25
 def rpc(method,params):
  global last_request,request_count

@@ -70,7 +70,7 @@ with patch.dict(os.environ, {'FASTNEAR_API_KEY':'synthetic-fastnear-key','TATUM_
         assert 'Authorization' not in s.request_headers()
     with patch.object(s,'RPC','https://archival-rpc.mainnet.near.org'):
         assert 'Authorization' not in s.request_headers() and 'x-api-key' not in s.request_headers()
-        assert s.request_interval()>=15
+        assert s.request_interval()>=61
     with patch.object(s,'RPC','https://near-mainnet.gateway.tatum.io'), patch.dict(os.environ,{'TATUM_API_KEY':''}):
         assert s.request_interval()>=15 and 'x-api-key' not in s.request_headers()
     with patch.object(s,'RPC','https://archival-rpc.mainnet.fastnear.com'), patch.object(s.OPENER,'open',side_effect=HTTPError('https://example.test/secret',402,'Payment Required',{},BytesIO(b'private token'))) as request, patch.object(s.time,'sleep'):
