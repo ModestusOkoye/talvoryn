@@ -14,6 +14,8 @@ on:
       - scripts/triage_supply_failure.py
       - scripts/test_triage_supply_failure.py
       - worker/storage.mjs
+      - migrations/0002_bounded_revisions.sql
+      - tests/recovery/bounded-revisions.test.mjs
       - worker/production.mjs
       - tests/recovery/supply-revision.test.mjs
       - .github/workflows/test-supply-publisher.yml
@@ -44,4 +46,4 @@ jobs:
       - name: Verify Worker syntax and concurrent-write safeguards
         run: |
           node --check worker/production.mjs
-          node --test tests/recovery/supply-revision.test.mjs
+          node --test tests/recovery/supply-revision.test.mjs tests/recovery/bounded-revisions.test.mjs
