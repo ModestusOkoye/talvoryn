@@ -3,42 +3,78 @@
 Default window: missing October onward, completed UTC days. No annual-rate estimates.
 Every successful RPC response is cached with its request and retrieval time.
 """
-import argparse,concurrent.futures,csv,datetime as dt,gzip,hashlib,json,os,pathlib,threading,time,urllib.request,urllib.error
+import argparse,concurrent.futures,csv,datetime as dt,gzip,hashlib,json,os,pathlib,threading,time,urllib.request,urllib.error,urllib.parse
 from decimal import Decimal, getcontext
 getcontext().prec=80
 ROOT=pathlib.Path(__file__).resolve().parents[1];OUT=ROOT/'dist/data';CACHE=OUT/'supply-evidence';CACHE.mkdir(parents=True,exist_ok=True)
-RPC=os.environ.get('NEAR_RPC_URL','https://archival-rpc.mainnet.fastnear.com');UTC=dt.timezone.utc
-pace=threading.Lock();last_request=0
-
+FASTNEAR_HOST='archival-rpc.mainnet.fastnear.com'
+PUBLIC_NEAR_HOST='archival-rpc.mainnet.near.org'
+RPC=os.environ.get('NEAR_ARCHIVE_RPC_URL') or os.environ.get('NEAR_RPC_URL') or ('https://'+FASTNEAR_HOST)
+UTC=dt.timezone.utc
+pace=threading.Lock();last_request=0;request_count=0
+class RpcBudgetExceeded(RuntimeError):pass
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):return None
+OPENER=urllib.request.build_opener(NoRedirect())
+def endpoint_host():
+ parts=urllib.parse.urlsplit(RPC)
+ if parts.scheme!='https' or not parts.hostname or parts.username or parts.password or parts.fragment:
+  raise RuntimeError('Archival RPC must use HTTPS without embedded userinfo')
+ return parts.hostname
+def source_label():
+ # Private provider hostname itself may contain an account identifier; don't persist it.
+ host=endpoint_host()
+ known={FASTNEAR_HOST,PUBLIC_NEAR_HOST,'near-mainnet.gateway.tatum.io'}
+ return ('https://'+host) if host in known else 'Configured archival NEAR RPC (private endpoint)'
+def request_headers():
+ host=endpoint_host()
+ headers={'Content-Type':'application/json','User-Agent':'TalvorynResearch/1.0'}
+ if host==FASTNEAR_HOST and os.environ.get('FASTNEAR_API_KEY'):
+  headers['Authorization']='Bearer '+os.environ['FASTNEAR_API_KEY']
+ if host=='near-mainnet.gateway.tatum.io' and os.environ.get('TATUM_API_KEY'):
+  headers['x-api-key']=os.environ['TATUM_API_KEY']
+ return headers
+def request_interval():
+ host=endpoint_host()
+ # No-key Tatum gateway is documented at 5 requests per minute per IP.
+ # Stay below that, count all attempts, and never rotate proxies or credentials.
+ if host==PUBLIC_NEAR_HOST or (host=='near-mainnet.gateway.tatum.io' and not os.environ.get('TATUM_API_KEY')):return 15.5
+ return 1.25
 def rpc(method,params):
- global last_request
+ global last_request,request_count
  req={'jsonrpc':'2.0','id':'near-lens-supply','method':method,'params':params}
- key=hashlib.sha256(json.dumps(req,sort_keys=True).encode()).hexdigest();p=CACHE/(key+'.json.gz')
+ # Provider-specific caching prevents evidence attribution from crossing endpoints.
+ key=hashlib.sha256(json.dumps({'endpointFingerprint':hashlib.sha256(RPC.encode()).hexdigest(),'req':req},sort_keys=True).encode()).hexdigest();p=CACHE/(key+'.json.gz')
  immutable='finality'not in params and 'latest'not in params
  if immutable and p.exists():return json.load(gzip.open(p,'rt'))['response']['result']
+ host=endpoint_host();max_requests=int(os.environ.get('NEAR_RPC_REQUEST_BUDGET','5000'))
+ if not 1<=max_requests<=5000:raise RuntimeError('Invalid archival RPC request budget')
+ spacing=request_interval()
  for attempt in range(6):
   try:
    with pace:
-    time.sleep(max(0,1.25-(time.monotonic()-last_request)));last_request=time.monotonic()
-   headers={'Content-Type':'application/json','User-Agent':'NEARLensResearch/1.0'}
-   if os.environ.get('FASTNEAR_API_KEY'):headers['Authorization']='Bearer '+os.environ['FASTNEAR_API_KEY']
-   q=urllib.request.Request(RPC,data=json.dumps(req).encode(),headers=headers)
-   with urllib.request.urlopen(q,timeout=35) as r:j=json.load(r)
-   if 'error'in j:raise ValueError(str(j['error']))
-   record={'endpoint':RPC,'request':req,'retrievedAt':dt.datetime.now(UTC).isoformat(),'response':j}
+    if request_count>=max_requests:raise RpcBudgetExceeded('Archival RPC request budget reached; no more requests')
+    time.sleep(max(0,spacing-(time.monotonic()-last_request)));last_request=time.monotonic();request_count+=1
+   q=urllib.request.Request(RPC,data=json.dumps(req).encode(),headers=request_headers())
+   with OPENER.open(q,timeout=35) as r:j=json.load(r)
+   if 'error'in j:
+    # Never expose a provider's potentially secret-bearing response in logs or artifacts.
+    raise ValueError('RPC returned UNKNOWN_BLOCK' if missing_height(j['error']) else 'RPC returned a JSON-RPC error')
+   record={'endpoint':source_label(),'request':req,'retrievedAt':dt.datetime.now(UTC).isoformat(),'response':j}
    tmp=p.with_suffix('.tmp-'+str(threading.get_ident()))
    with gzip.open(tmp,'wt') as f:json.dump(record,f,separators=(',',':'))
    tmp.replace(p);return j['result']
-  except ValueError:raise
+  except (ValueError,RpcBudgetExceeded):raise
   except urllib.error.HTTPError as e:
-   if e.code in (400, 401, 403, 404, 422):
+   if 300<=e.code<500 and e.code!=429:
     detail=e.read(1600).decode('utf-8',errors='replace')
-    safe_params={k:(v if k!='block_id' else str(v)[:100]) for k,v in params.items()}
-    raise RuntimeError(f'RPC HTTP {e.code} method={method} params={safe_params} response={detail[:900]}') from e
-   if attempt==5:raise
+    category=' UNKNOWN_BLOCK' if missing_height(detail) else ''
+    # 402 is terminal, just like unauthorized/forbidden; never retry exhausted quota.
+    raise RuntimeError(f'RPC HTTP {e.code} method={method} provider={source_label()}{category}') from None
+   if attempt==5:raise RuntimeError(f'RPC HTTP {e.code} method={method} provider={source_label()}') from None
    time.sleep((15 if e.code==429 else 2)*(attempt+1))
   except Exception:
-   if attempt==5:raise
+   if attempt==5:raise RuntimeError(f'RPC request failed method={method} provider={source_label()}') from None
    time.sleep(2*(attempt+1))
 
 def block(h):return rpc('block',{'block_id':h})
@@ -104,7 +140,10 @@ def export_csv(data):
   w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
   for m in data['months']:
    cv=lambda k:str(Decimal(m[k])/Decimal(10**24))
-   w.writerow({'month':m['month'],'from':m['from'],'toExclusive':m['toExclusive'],'issuanceNEAR':cv('mintYocto'),'burnedNEAR':cv('burnYocto'),'supplyChangeNEAR':cv('supplyChangeYocto'),'epochCount':m['epochCount'],'startBlockHeight':m['startBlock']['height'],'endBlockHeight':m['endBlock']['height'],'startBlockHash':m['startBlock']['hash'],'endBlockHash':m['endBlock']['hash'],'source':RPC})
+   w.writerow({'month':m['month'],'from':m['from'],'toExclusive':m['toExclusive'],'issuanceNEAR':cv('mintYocto'),'burnedNEAR':cv('burnYocto'),'supplyChangeNEAR':cv('supplyChangeYocto'),'epochCount':m['epochCount'],'startBlockHeight':m['startBlock']['height'],'endBlockHeight':m['endBlock']['height'],'startBlockHash':m['startBlock']['hash'],'endBlockHash':m['endBlock']['hash'],'source':source_label()})
+
+class MissingClosingEpochCoverage(RuntimeError):
+ pass
 
 def collect(start='2026-10-01',end=None,workers=8):
  end=end or dt.datetime.now(UTC).date().isoformat();head=rpc('block',{'finality':'final'});latest=rpc('validators',{'latest':None});assert ns(end)<=stamp(head)
@@ -129,7 +168,12 @@ def collect(start='2026-10-01',end=None,workers=8):
  events=sorted(byhash.values(),key=lambda e:e['block']['height'])
  for a,b in zip(events,events[1:]):assert b['block']['epoch_id']==a['previousBlock']['hash'],f'Epoch gap at {a["block"]["height"]} to {b["block"]["height"]}'
  assert int(events[0]['block']['timestamp_nanosec'])<=ns(start)
- assert int(events[-1]['block']['timestamp_nanosec'])>=ns(end),'Missing closing epoch coverage'
+ closing=events[-1]['block']
+ if int(closing['timestamp_nanosec'])<ns(end):
+  raise MissingClosingEpochCoverage(
+   f'Missing closing epoch coverage for {end}: last epoch block '
+   f'{closing["height"]} ({closing["timestamp_nanosec"]} ns); finalized head {head_height}'
+  )
  paid=None;paid_event=None
  if last>=latest['epoch_start_height']:
   current_index=next((i for i,e in enumerate(events) if e['block']['height']==latest['epoch_start_height']),None)
@@ -142,7 +186,7 @@ def collect(start='2026-10-01',end=None,workers=8):
   es=[e for e in events if ns(a)<=int(e['block']['timestamp_nanosec'])<ns(b)];mint=sum(int(e['mintedYocto'])for e in es);delta=int(bounds[b]['before']['total_supply'])-int(bounds[a]['before']['total_supply']);burn=mint-delta;assert burn>=0
   cv=lambda v:float(Decimal(v)/Decimal(10**24))
   months.append({'month':a[:7],'from':a,'toExclusive':b,'mint':cv(mint),'burn':cv(burn),'mintYocto':str(mint),'burnYocto':str(burn),'supplyChangeYocto':str(delta),'epochCount':len(es),'startBlock':bounds[a]['before'],'endBlock':bounds[b]['before']})
- data={'meta':{'retrievedAt':dt.datetime.now(UTC).isoformat(),'from':start,'toExclusive':end,'rpc':RPC,'method':'At each epoch start, issuance = block total_supply minus previous total_supply plus balance_burnt in newly included chunks. Period burns = collected issuance minus observed change in total supply. Burns are inferred, not a transaction-fee sum.','accountingSource':'https://github.com/near/nearcore/blob/9f88300a66a52872b9432dde3287d11e42831e91/core/primitives/src/block.rs','rewardCrossCheck':{'responseEpoch':latest['epoch_height'] if paid is not None else None,'paidAtBlock':paid_event['block']['hash'] if paid_event is not None else None,'mintedYocto':str(paid) if paid is not None else None,'matched':True if paid is not None else None,'status':'not_applicable_historical_window' if paid is None else 'passed'},'finalisedHead':slim(head),'networkFeesCollected':False},'months':months,'boundaries':bounds,'issuanceEvents':events}
+ data={'meta':{'retrievedAt':dt.datetime.now(UTC).isoformat(),'from':start,'toExclusive':end,'rpc':source_label(),'method':'At each epoch start, issuance = block total_supply minus previous total_supply plus balance_burnt in newly included chunks. Period burns = collected issuance minus observed change in total supply. Burns are inferred, not a transaction-fee sum.','accountingSource':'https://github.com/near/nearcore/blob/9f88300a66a52872b9432dde3287d11e42831e91/core/primitives/src/block.rs','rewardCrossCheck':{'responseEpoch':latest['epoch_height'] if paid is not None else None,'paidAtBlock':paid_event['block']['hash'] if paid_event is not None else None,'mintedYocto':str(paid) if paid is not None else None,'matched':True if paid is not None else None,'status':'not_applicable_historical_window' if paid is None else 'passed'},'finalisedHead':slim(head),'networkFeesCollected':False},'months':months,'boundaries':bounds,'issuanceEvents':events}
  (OUT/'supply-history.json').write_text(json.dumps(data,indent=2));export_csv(data)
  print(json.dumps({'months':[{k:m[k]for k in ['month','mint','burn','epochCount']}for m in months],'allChecksPassed':True},indent=2),flush=True);return data
 
@@ -157,7 +201,7 @@ def apply(history=None):
   m['notes']=[n for n in m['notes']if 'Issuance not yet extended'not in n and 'Issuance/burns and'not in n]
   m['notes'].append('Issuance: exact epoch-boundary blockchain records. Burns: issuance minus observed supply change. Raw RPC evidence retained.')
   changes.append(m['month'])
- data['meta']['sources']['supply']=RPC;data['meta']['supplyCoverage']=history['meta'];data['meta']['definitions']['mint']='Gross issuance from exact epoch-boundary supply and burn records for the collected history.';data['meta']['definitions']['burn']='Issuance minus observed total-supply increase across UTC boundaries; inferred network-wide burns.'
+ data['meta']['sources']['supply']=source_label();data['meta']['supplyCoverage']=history['meta'];data['meta']['definitions']['mint']='Gross issuance from exact epoch-boundary supply and burn records for the collected history.';data['meta']['definitions']['burn']='Issuance minus observed total-supply increase across UTC boundaries; inferred network-wide burns.'
  p.write_text(json.dumps(data,indent=2,allow_nan=False));return changes
 
 if __name__=='__main__':

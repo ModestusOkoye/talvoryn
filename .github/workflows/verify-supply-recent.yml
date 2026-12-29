@@ -15,6 +15,11 @@ on:
         description: 'Exclusive UTC end date (YYYY-MM-DD), no later than today'
         required: true
         type: string
+      publish:
+        description: 'Explicitly allow guarded publication; otherwise staging only'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +34,10 @@ jobs:
     timeout-minutes: 55
     env:
       FASTNEAR_API_KEY: ${{ secrets.FASTNEAR_API_KEY }}
+      NEAR_ARCHIVE_RPC_URL: ${{ secrets.NEAR_ARCHIVE_RPC_URL }}
+      TATUM_API_KEY: ${{ secrets.TATUM_API_KEY }}
       NEAR_RPC_URL: https://archival-rpc.mainnet.fastnear.com
+      NEAR_RPC_REQUEST_BUDGET: 250
       START: ${{ inputs.start }}
       END: ${{ inputs.end }}
     steps:
@@ -49,7 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -n "$FASTNEAR_API_KEY" || { echo "::error::Missing FASTNEAR_API_KEY secret"; exit 1; }
+          test -n "$NEAR_ARCHIVE_RPC_URL" || test -n "$FASTNEAR_API_KEY" || { echo "::error::Missing archival provider configuration"; exit 1; }
           python - <<'PY'
           import datetime as dt, os
           start=dt.date.fromisoformat(os.environ['START'])
@@ -89,7 +97,7 @@ jobs:
 
       - name: Publish verified days to Cloudflare D1 (only when explicitly enabled)
         id: publish
-        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' && (github.event_name == 'schedule' || inputs.publish == true) }}
         env:
           OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
           TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
@@ -98,7 +106,7 @@ jobs:
           test -n "$OWNER_API_TOKEN" || { echo "::error::OWNER_API_TOKEN secret is missing"; exit 1; }
           python scripts/publish_verified_supply.py
       - name: Explain inactive publishing
-        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH != 'enabled' }}
+        if: ${{ success() && (vars.SUPPLY_AUTO_PUBLISH != 'enabled' || (github.event_name != 'schedule' && inputs.publish != true)) }}
         run: echo "Archival tests passed; publication is gated until SUPPLY_AUTO_PUBLISH repository variable is enabled after live baseline review."
 
       - name: Diagnose Cloudflare access automatically after a failed publication

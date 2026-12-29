@@ -11,7 +11,7 @@ export async function writeIfCurrent(db,name,data,expectedHash,through=null){
   if(new TextEncoder().encode(payload).length>1900000)throw Error('Dataset exceeds D1 row budget');
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(payload))),b=>b.toString(16).padStart(2,'0')).join('');
   const results=await db.batch([
-    db.prepare('INSERT OR IGNORE INTO dataset_versions(name,hash,payload,source_through,fetched_at) VALUES(?,?,?,?,?)').bind(name,hash,payload,through,new Date().toISOString()),
+    db.prepare('INSERT OR IGNORE INTO dataset_versions(name,hash,payload,source_through,fetched_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM dataset_current WHERE name=? AND hash=?)').bind(name,hash,payload,through,new Date().toISOString(),name,expectedHash),
     db.prepare('UPDATE dataset_current SET hash=? WHERE name=? AND hash=?').bind(hash,name,expectedHash)
   ]);
   if(results[1]?.meta?.changes!==1)return {conflict:true};
