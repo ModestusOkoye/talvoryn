@@ -63,6 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REUSE_VALIDATED_STAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_validated_stage == true }}
+          AUTO_REUSE_VALIDATED_STAGE: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.SUPPLY_KEYLESS_AUTO_PUBLISH == 'enabled' }}
         run: python scripts/supply_daily_plan.py plan
       - name: Check keyless provider and UTC window before any archival requests
         if: steps.plan.outputs.mode == 'collect'
@@ -95,7 +96,7 @@ jobs:
           cp dist/data/supply-history.json recent-supply-results/supply-history.json
           cp dist/data/supply-validation.json recent-supply-results/supply-validation.json
           sha256sum recent-supply-results/supply-*.json > recent-supply-results/SHA256SUMS
-      - name: Download exact prior validated stage (manual reuse only)
+      - name: Download exact prior validated stage (reuse only)
         if: steps.plan.outputs.mode == 'reuse'
         uses: actions/download-artifact@v5
         with:

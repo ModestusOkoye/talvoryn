@@ -96,11 +96,11 @@ def select_stage(api, repository_id, start, now):
             valid.append((a["id"],rid))
     return max(valid) if valid else None
 
-def choose_mode(window, stage, reuse):
+def choose_mode(window, stage, reuse, auto_reuse=False):
     if window is None:
         return "skip"
     if stage:
-        return "reuse" if reuse else "skip"
+        return "reuse" if reuse or auto_reuse else "skip"
     require(not reuse, "no validated unexpired stage for requested recovery; do not recollect")
     return "collect"
 
@@ -122,6 +122,7 @@ def run_plan():
     live=get_json(WORKER+"/data/supply-daily.json")
     window=next_window(live,today,os.getenv("REQUEST_START",""),os.getenv("REQUEST_END",""))
     reuse=os.getenv("REUSE_VALIDATED_STAGE","").lower()=="true"
+    auto_reuse=os.getenv("AUTO_REUSE_VALIDATED_STAGE","").lower()=="true"
     stage=None
     if window:
         repo=os.environ["GITHUB_REPOSITORY"]
@@ -130,7 +131,7 @@ def run_plan():
         require(bool(token),"GitHub read-only metadata token missing")
         api=lambda path:get_json("https://api.github.com/repos/"+repo+path,token)
         stage=select_stage(api,int(os.environ["GITHUB_REPOSITORY_ID"]),window[0],dt.datetime.now(UTC))
-    mode=choose_mode(window,stage,reuse)
+    mode=choose_mode(window,stage,reuse,auto_reuse)
     start,end=window or ("","")
     print("Daily plan:",mode,"window",start,end,"validated prior artifact",stage or "none",flush=True)
     with open(os.environ["GITHUB_OUTPUT"],"a") as out:

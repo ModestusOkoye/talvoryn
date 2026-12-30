@@ -70,6 +70,9 @@ class StageTests(unittest.TestCase):
     def test_bad_digest_refused(self):
         with self.assertRaises(ValueError):self.select([sample(digest=None)])
     def test_gate_off_prior_stage_skip(self):self.assertEqual(choose_mode((START,"2026-12-31"),(123,456),False),"skip")
+    def test_gate_on_scheduled_prior_stage_reuses_without_rpc(self):self.assertEqual(choose_mode((START,"2026-12-31"),(123,456),False,True),"reuse")
+    def test_gate_on_without_prior_stage_collects_next_missing(self):self.assertEqual(choose_mode((START,"2026-12-31"),None,False,True),"collect")
+    def test_gate_on_no_gap_skip(self):self.assertEqual(choose_mode(None,None,False,True),"skip")
     def test_explicit_reuse_no_provider(self):self.assertEqual(choose_mode((START,"2026-12-31"),(123,456),True),"reuse")
     def test_manual_reuse_missing_refuse_not_collect(self):
         with self.assertRaises(ValueError):choose_mode((START,"2026-12-31"),None,True)
