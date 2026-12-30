@@ -196,10 +196,30 @@ def publish_or_confirm(merged, rows, protected, expected_revision):
                 "protected history changed: " + day)
     return result
 
-def main(dry_run=False):
+def require_contiguous_append(rows, live, new_days):
+    """Daily workflow must resume from the verified live frontier, never jump a gap."""
+    if not new_days:
+        return
+    old = indexed(live.get("daily"), "live")
+    anchor = live.get("meta", {}).get("lastVerifiedMergeThrough")
+    require(isinstance(anchor, str) and anchor in old and anchor == max(old),
+            "verified live frontier missing or inconsistent; use reviewed recovery")
+    previous = anchor
+    for day in sorted(new_days):
+        expected = (dt.date.fromisoformat(previous) + dt.timedelta(days=1)).isoformat()
+        require(day == expected, "verified daily gap: expected " + expected + " before " + day)
+        previous_row = old[previous] if previous in old else rows[previous]
+        require(bool(previous_row.get("endBlock")) and
+                previous_row["endBlock"] == rows[day].get("startBlock"),
+                "verified frontier block mismatch: " + previous + " / " + day)
+        previous = day
+
+def main(dry_run=False, require_contiguous=False):
     incoming, rows = validate()
     live = request("/data/supply-daily.json")
     merged, new_days, protected = merge(incoming, rows, live)
+    if require_contiguous:
+        require_contiguous_append(rows, live, new_days)
     print("Checked", len(rows), "verified days;", len(new_days), "new days;", len(protected), "protected historical rows", flush=True)
     if dry_run:
         print("Read-only publication plan:", json.dumps({"datesToAppend": new_days, "protectedHistoricalRows": len(protected)}), flush=True)
@@ -216,10 +236,15 @@ def main(dry_run=False):
     require(request("/data/supply-daily.json") == live, "live dataset changed before revision-guarded write")
     result = publish_or_confirm(merged, rows, protected, revision["hash"])
     print("Published and verified", len(new_days), "new dates, hash:", result["hash"], flush=True)
-    request("/api/admin/refresh", {}, authorized=True)
-    print("Requested performance refresh", flush=True)
+    if require_contiguous:
+        print("Performance will recompute on the existing Worker schedule; no duplicate collection requested", flush=True)
+    else:
+        request("/api/admin/refresh", {}, authorized=True)
+        print("Requested performance refresh", flush=True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Validate and compare with live data; never write.")
-    main(parser.parse_args().dry_run)
+    parser.add_argument("--require-contiguous", action="store_true", help="Require every new day to extend the verified live frontier without gaps.")
+    args = parser.parse_args()
+    main(args.dry_run, args.require_contiguous)
