@@ -1,23 +1,34 @@
 name: Verify recent NEAR daily supply (staging)
 
-# Daily automatic UTC verification with downloadable evidence.
-# Production publication remains gated by the SUPPLY_AUTO_PUBLISH repository variable.
+# Daily automatic UTC verification; allow time for the finalized epoch after midnight.
+# Production publication remains gated by the SUPPLY_KEYLESS_AUTO_PUBLISH repository variable.
 on:
   schedule:
-    - cron: '23 3 * * *'
+    - cron: '23 9 * * *'
   workflow_dispatch:
     inputs:
       start:
-        description: 'Inclusive UTC start date (YYYY-MM-DD); use a recent 1-3 day window'
+        description: 'Inclusive UTC start; earliest missing verified completed day only'
         required: true
         type: string
       end:
         description: 'Exclusive UTC end date (YYYY-MM-DD), no later than today'
         required: true
         type: string
+      reuse_validated_stage:
+        description: 'Reuse exact previously validated stage; never recollect if selected'
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 'Explicitly allow guarded publication; otherwise staging only'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: supply-recent-verification
@@ -28,78 +39,118 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
-      FASTNEAR_API_KEY: ${{ secrets.FASTNEAR_API_KEY }}
-      NEAR_RPC_URL: https://archival-rpc.mainnet.fastnear.com
-      START: ${{ inputs.start }}
-      END: ${{ inputs.end }}
+      FASTNEAR_API_KEY: ''
+      NEAR_ARCHIVE_RPC_URL: https://near-mainnet.gateway.tatum.io
+      TATUM_API_KEY: ''
+      NEAR_RPC_URL: https://near-mainnet.gateway.tatum.io
+      NEAR_RPC_REQUEST_BUDGET: 150
+      REQUEST_START: ${{ inputs.start }}
+      REQUEST_END: ${{ inputs.end }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Select last completed UTC day for scheduled runs
+      - name: Check publication and recovery safeguards offline before production access
+        run: |
+          python -m py_compile scripts/publish_verified_supply.py scripts/test_publish_verified_supply.py scripts/supply_daily_plan.py
+          python scripts/test_publish_verified_supply.py
+          python scripts/test_supply_daily_plan.py
+      - name: Test collector error handling
+        run: python scripts/test_supply_preflight.py
+      - name: Select earliest missing completed UTC day and stage decision (read only)
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_VALIDATED_STAGE: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_validated_stage == true }}
+          AUTO_REUSE_VALIDATED_STAGE: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' && vars.SUPPLY_KEYLESS_AUTO_PUBLISH == 'enabled' }}
+        run: python scripts/supply_daily_plan.py plan
+      - name: Check keyless provider and UTC window before any archival requests
+        if: steps.plan.outputs.mode == 'collect'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$START" ] || [ -z "$END" ]; then
-            echo "START=$(date -u -d 'yesterday' +%F)" >> "$GITHUB_ENV"
-            echo "END=$(date -u +%F)" >> "$GITHUB_ENV"
-          fi
-      - name: Check secret and UTC window before any archival requests
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$FASTNEAR_API_KEY" || { echo "::error::Missing FASTNEAR_API_KEY secret"; exit 1; }
-          python - <<'PY'
+          test "$NEAR_ARCHIVE_RPC_URL" = "https://near-mainnet.gateway.tatum.io"
+          test "$NEAR_RPC_URL" = "$NEAR_ARCHIVE_RPC_URL"
+          test -z "$FASTNEAR_API_KEY" && test -z "$TATUM_API_KEY"
+          test "$NEAR_RPC_REQUEST_BUDGET" = 150
+          python - <<'PYCODE'
           import datetime as dt, os
           start=dt.date.fromisoformat(os.environ['START'])
           end=dt.date.fromisoformat(os.environ['END'])
           today=dt.datetime.now(dt.timezone.utc).date()
           assert start>=dt.date(2026,11,1), 'Preserve verified April-October months'
-          assert start<end<=today, 'Only fully elapsed UTC days may be reconstructed'
-          assert (end-start).days<=3, 'First-stage verification is limited to 3 days'
+          assert start<end<=today and (end-start).days==1, 'Only one fully elapsed UTC day'
           print('Verified collection window:',start,'to',end,'(exclusive)')
-          PY
-      - name: Check publication and recovery safeguards offline before production access
-        run: |
-          python -m py_compile scripts/publish_verified_supply.py scripts/test_publish_verified_supply.py
-          python scripts/test_publish_verified_supply.py
-
-      - name: Test collector error handling
-        run: python scripts/test_supply_preflight.py
+          PYCODE
       - name: Reconstruct and validate recent supply
+        id: collect
+        if: steps.plan.outputs.mode == 'collect'
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/refresh_supply_daily.py --start "$START" --end "$END"
+          python -u scripts/refresh_supply_daily.py --start "$START" --end "$END"
           python scripts/validate_supply.py
           mkdir -p recent-supply-results
           cp dist/data/supply-daily.json recent-supply-results/supply-daily.json
           cp dist/data/supply-history.json recent-supply-results/supply-history.json
           cp dist/data/supply-validation.json recent-supply-results/supply-validation.json
-          echo "Validated staging artifacts only; production D1 was not changed."
-      - name: Retain verification evidence
-        if: always()
+          sha256sum recent-supply-results/supply-*.json > recent-supply-results/SHA256SUMS
+      - name: Download exact prior validated stage (reuse only)
+        if: steps.plan.outputs.mode == 'reuse'
+        uses: actions/download-artifact@v5
+        with:
+          artifact-ids: ${{ steps.plan.outputs.artifact_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.plan.outputs.run_id }}
+          path: staged-reuse
+      - name: Independently revalidate reused stage without archival requests
+        if: steps.plan.outputs.mode == 'reuse'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/supply_daily_plan.py restore staged-reuse "$START" "$END" dist/data
+          python scripts/validate_supply.py
+      - name: Compare verified day to live frontier (read only)
+        if: steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'reuse'
+        env:
+          TALVORYN_WORKER_URL: https://talvoryn-data.paulsimonmodus.workers.dev
+        run: python scripts/publish_verified_supply.py --dry-run --require-contiguous
+      - name: Retain validated stage evidence
+        if: steps.plan.outputs.mode == 'collect'
         uses: actions/upload-artifact@v4
         with:
-          name: near-supply-recent-${{ github.run_id }}-${{ github.run_attempt }}
-          path: recent-supply-results/
+          name: near-supply-stage-${{ steps.plan.outputs.start }}
+          path: |
+            recent-supply-results/
+            dist/data/supply-evidence/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain partial or failed raw evidence separately
+        if: ${{ failure() && steps.plan.outputs.mode == 'collect' && steps.collect.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: near-supply-failed-${{ steps.plan.outputs.start }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            recent-supply-results/
+            dist/data/supply-evidence/
           if-no-files-found: warn
           retention-days: 7
 
       - name: Publish verified days to Cloudflare D1 (only when explicitly enabled)
         id: publish
-        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+        if: ${{ success() && (steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'reuse') && github.ref == 'refs/heads/main' && vars.SUPPLY_KEYLESS_AUTO_PUBLISH == 'enabled' && (github.event_name == 'schedule' || inputs.publish == true) }}
         env:
           OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
-          TALVORYN_WORKER_URL: ${{ vars.TALVORYN_WORKER_URL }}
+          TALVORYN_WORKER_URL: https://talvoryn-data.paulsimonmodus.workers.dev
         run: |
           set -euo pipefail
           test -n "$OWNER_API_TOKEN" || { echo "::error::OWNER_API_TOKEN secret is missing"; exit 1; }
-          python scripts/publish_verified_supply.py
+          python scripts/publish_verified_supply.py --require-contiguous
       - name: Explain inactive publishing
-        if: ${{ success() && vars.SUPPLY_AUTO_PUBLISH != 'enabled' }}
-        run: echo "Archival tests passed; publication is gated until SUPPLY_AUTO_PUBLISH repository variable is enabled after live baseline review."
+        if: ${{ success() && (steps.plan.outputs.mode == 'collect' || steps.plan.outputs.mode == 'reuse') && (github.ref != 'refs/heads/main' || vars.SUPPLY_KEYLESS_AUTO_PUBLISH != 'enabled' || (github.event_name != 'schedule' && inputs.publish != true)) }}
+        run: echo "Archival tests passed; publication is gated until SUPPLY_KEYLESS_AUTO_PUBLISH repository variable is enabled after live baseline review."
 
       - name: Diagnose Cloudflare access automatically after a failed publication
         if: ${{ failure() && steps.publish.outcome == 'failure' }}

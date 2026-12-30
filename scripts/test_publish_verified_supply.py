@@ -80,6 +80,58 @@ class PublisherSafety(unittest.TestCase):
             p["main"](dry_run=True)
         mocked.assert_called_once_with("/data/supply-daily.json")
 
+class ContiguousDailySafety(unittest.TestCase):
+    def setUp(self):
+        self.day = "2026-12-29"
+        self.last = "2026-12-28"
+        self.live = {"meta": {"lastVerifiedMergeThrough": self.last},
+                     "daily": [row(self.last)]}
+        self.entry = {**row(self.day), "startBlock": self.live["daily"][0]["endBlock"]}
+        self.guard = p["require_contiguous_append"]
+
+    def test_exact_verified_frontier_append_accepted(self):
+        self.guard({self.day: self.entry}, self.live, [self.day])
+
+    def test_gap_refused(self):
+        with self.assertRaisesRegex(SystemExit, "verified daily gap"):
+            self.guard({"2026-12-30": row("2026-12-30")}, self.live, ["2026-12-30"])
+
+    def test_missing_anchor_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier missing"):
+            self.guard({self.day:self.entry}, {**self.live,"meta":{}}, [self.day])
+
+    def test_inconsistent_anchor_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier missing"):
+            self.guard({self.day:self.entry}, {**self.live,"daily":[row(self.last),row("2026-12-30")]}, [self.day])
+
+    def test_missing_frontier_hash_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier block mismatch"):
+            self.guard({self.day:row(self.day)}, {**self.live,"daily":[{"date":self.last}]}, [self.day])
+
+    def test_existing_retry_has_no_write(self):
+        self.guard({self.day:self.entry}, self.live, [])
+
+    def test_strict_publication_never_requests_broad_refresh(self):
+        incoming = {"daily": [self.entry], "boundaries": {}}
+        calls = unittest.mock.Mock(side_effect=[self.live, self.live, {"hash":"a"*64}, self.live])
+        publish = unittest.mock.Mock(return_value={"hash":"new"})
+        with patch.dict(p["main"].__globals__, {"TOKEN":"test-only", "request":calls,
+                "validate":lambda:(incoming,{self.day:self.entry}), "publish_or_confirm":publish}):
+            p["main"](require_contiguous=True)
+        publish.assert_called_once()
+        self.assertEqual(calls.call_count,4)
+        self.assertNotIn(unittest.mock.call("/api/admin/refresh",{},authorized=True),calls.call_args_list)
+
+    def test_legacy_manual_publication_still_requests_refresh(self):
+        incoming = {"daily": [self.entry], "boundaries": {}}
+        calls = unittest.mock.Mock(side_effect=[self.live, self.live, {"hash":"a"*64}, self.live, {}])
+        publish = unittest.mock.Mock(return_value={"hash":"new"})
+        with patch.dict(p["main"].__globals__, {"TOKEN":"test-only", "request":calls,
+                "validate":lambda:(incoming,{self.day:self.entry}), "publish_or_confirm":publish}):
+            p["main"]()
+        publish.assert_called_once()
+        calls.assert_called_with("/api/admin/refresh",{},authorized=True)
+
 class RetrySafety(unittest.TestCase):
     def test_transient_get_recovers_after_two_failures(self):
         error = urllib.error.HTTPError("https://example.test", 503, "Unavailable", {}, None)

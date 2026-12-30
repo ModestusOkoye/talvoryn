@@ -8,6 +8,8 @@ on:
       - scripts/test_publish_verified_supply.py
       - scripts/refresh_supply.py
       - scripts/test_supply_preflight.py
+      - scripts/supply_daily_plan.py
+      - scripts/test_supply_daily_plan.py
       - scripts/prepare_november_supply_recovery.py
       - .github/workflows/recover-november-supply.yml
       - .github/workflows/verify-supply-recent.yml
@@ -36,6 +38,7 @@ jobs:
         run: |
           python scripts/test_publish_verified_supply.py
           python scripts/test_supply_preflight.py
+          python scripts/test_supply_daily_plan.py
       - name: Run incident triage classifier tests (offline)
         run: python scripts/test_triage_supply_failure.py
       - uses: actions/setup-node@v4
