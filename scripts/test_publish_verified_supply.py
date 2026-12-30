@@ -80,6 +80,37 @@ class PublisherSafety(unittest.TestCase):
             p["main"](dry_run=True)
         mocked.assert_called_once_with("/data/supply-daily.json")
 
+class ContiguousDailySafety(unittest.TestCase):
+    def setUp(self):
+        self.day = "2026-12-29"
+        self.last = "2026-12-28"
+        self.live = {"meta": {"lastVerifiedMergeThrough": self.last},
+                     "daily": [row(self.last)]}
+        self.entry = {**row(self.day), "startBlock": self.live["daily"][0]["endBlock"]}
+        self.guard = p["require_contiguous_append"]
+
+    def test_exact_verified_frontier_append_accepted(self):
+        self.guard({self.day: self.entry}, self.live, [self.day])
+
+    def test_gap_refused(self):
+        with self.assertRaisesRegex(SystemExit, "verified daily gap"):
+            self.guard({"2026-12-30": row("2026-12-30")}, self.live, ["2026-12-30"])
+
+    def test_missing_anchor_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier missing"):
+            self.guard({self.day:self.entry}, {**self.live,"meta":{}}, [self.day])
+
+    def test_inconsistent_anchor_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier missing"):
+            self.guard({self.day:self.entry}, {**self.live,"daily":[row(self.last),row("2026-12-30")]}, [self.day])
+
+    def test_missing_frontier_hash_refused(self):
+        with self.assertRaisesRegex(SystemExit, "frontier block mismatch"):
+            self.guard({self.day:row(self.day)}, {**self.live,"daily":[{"date":self.last}]}, [self.day])
+
+    def test_existing_retry_has_no_write(self):
+        self.guard({self.day:self.entry}, self.live, [])
+
 class RetrySafety(unittest.TestCase):
     def test_transient_get_recovers_after_two_failures(self):
         error = urllib.error.HTTPError("https://example.test", 503, "Unavailable", {}, None)
