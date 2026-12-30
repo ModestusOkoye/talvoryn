@@ -1,0 +1,80 @@
+name: Talvoryn keyless archive Dec29 proof (staging only)
+
+on:
+  push:
+    branches: ['test/keyless-dec29-one-shot']
+    paths: ['.github/workflows/verify-keyless-dec29-one-shot.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-recent-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/keyless-dec29-one-shot' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      FASTNEAR_API_KEY: ''
+      TATUM_API_KEY: ''
+      NEAR_ARCHIVE_RPC_URL: https://near-mainnet.gateway.tatum.io
+      NEAR_RPC_URL: https://near-mainnet.gateway.tatum.io
+      NEAR_RPC_REQUEST_BUDGET: '150'
+      START: '2026-12-29'
+      END: '2026-12-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify fixed keyless provider and completed one-day UTC window
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$NEAR_ARCHIVE_RPC_URL" = https://near-mainnet.gateway.tatum.io
+          test "$NEAR_RPC_URL" = "$NEAR_ARCHIVE_RPC_URL"
+          test -z "$FASTNEAR_API_KEY" && test -z "$TATUM_API_KEY"
+          test "$NEAR_RPC_REQUEST_BUDGET" = 150
+          python - <<'PY'
+          import datetime as dt, os
+          start=dt.date.fromisoformat(os.environ['START'])
+          end=dt.date.fromisoformat(os.environ['END'])
+          assert (start.isoformat(),end.isoformat())==('2026-12-29','2026-12-30')
+          assert start<end<=dt.datetime.now(dt.timezone.utc).date()
+          assert (end-start).days==1
+          PY
+      - name: Verify collector and safety guards offline
+        run: |
+          python -B scripts/test_supply_preflight.py
+          python -B scripts/test_publish_verified_supply.py
+          PYTHONPATH=scripts python -B - <<'PY'
+          import refresh_supply as s
+          assert s.source_label()=='https://near-mainnet.gateway.tatum.io'
+          assert s.request_interval()>=15.5
+          assert 'Authorization' not in s.request_headers()
+          assert 'x-api-key' not in s.request_headers()
+          PY
+      - name: Reconstruct and validate only Dec29 (no publication)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u scripts/refresh_supply_daily.py --start "$START" --end "$END"
+          python -u scripts/validate_supply.py
+          mkdir -p recent-supply-results
+          cp dist/data/supply-daily.json dist/data/supply-history.json dist/data/supply-validation.json recent-supply-results/
+          sha256sum recent-supply-results/* | tee recent-supply-results/SHA256SUMS
+      - name: Retain evidence including incomplete raw responses if collection fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: near-supply-keyless-dec29-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            recent-supply-results/
+            dist/data/supply-evidence/
+          if-no-files-found: warn
+          retention-days: 7
