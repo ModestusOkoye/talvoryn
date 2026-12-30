@@ -1,0 +1,93 @@
+name: Talvoryn keyless publisher auth proof (read only)
+
+on:
+  push:
+    branches:
+      - test/keyless-publisher-auth-readonly
+    paths:
+      - .github/workflows/check-keyless-publisher-auth-readonly.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keyless-publisher-auth-readonly
+  cancel-in-progress: false
+
+jobs:
+  read-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      OWNER_API_TOKEN: ${{ secrets.OWNER_API_TOKEN }}
+      OLD_GATE_ENABLED: ${{ vars.SUPPLY_AUTO_PUBLISH == 'enabled' }}
+      NEW_GATE_ENABLED: ${{ vars.SUPPLY_KEYLESS_AUTO_PUBLISH == 'enabled' }}
+      OLD_GATE_EXISTS: ${{ vars.SUPPLY_AUTO_PUBLISH != '' }}
+      NEW_GATE_EXISTS: ${{ vars.SUPPLY_KEYLESS_AUTO_PUBLISH != '' }}
+      WORKER_URL_SET: ${{ vars.TALVORYN_WORKER_URL != '' }}
+      WORKER_URL_CORRECT: ${{ vars.TALVORYN_WORKER_URL == '' || vars.TALVORYN_WORKER_URL == 'https://talvoryn-data.paulsimonmodus.workers.dev' || vars.TALVORYN_WORKER_URL == 'https://talvoryn-data.paulsimonmodus.workers.dev/' }}
+      FASTNEAR_KEY_SET: ${{ secrets.FASTNEAR_API_KEY != '' }}
+      ARCHIVE_URL_SET: ${{ secrets.NEAR_ARCHIVE_RPC_URL != '' }}
+      TATUM_KEY_SET: ${{ secrets.TATUM_API_KEY != '' }}
+    steps:
+      - name: Confirm metadata booleans and exact authorization without writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, re, sys, urllib.request, urllib.error
+          BASE = "https://talvoryn-data.paulsimonmodus.workers.dev"
+          EXPECTED = "9598a692dc77e151342286899887ee81427ee233c0d2a098addfc0046d659214"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
+          token=os.environ.get("OWNER_API_TOKEN","")
+          booleans={key: os.environ.get(key,"").lower()=="true" for key in (
+              "OLD_GATE_EXISTS","OLD_GATE_ENABLED","NEW_GATE_EXISTS","NEW_GATE_ENABLED",
+              "WORKER_URL_SET","WORKER_URL_CORRECT","FASTNEAR_KEY_SET","ARCHIVE_URL_SET","TATUM_KEY_SET")}
+          booleans["OWNER_API_TOKEN_SET"]=bool(token)
+          print("Metadata only:",json.dumps(booleans,sort_keys=True),flush=True)
+          def fetch(path, authorized=False):
+              headers={"Accept":"application/json","User-Agent":"Mozilla/5.0","Cache-Control":"no-cache"}
+              if authorized:
+                  headers["Authorization"]="Bearer "+token
+              req=urllib.request.Request(BASE+path,headers=headers,method="GET")
+              try:
+                  with opener.open(req,timeout=20) as res:
+                      return res.status,res.read(2_000_000)
+              except urllib.error.HTTPError as e:
+                  print("GET HTTP",path,e.code,"mitigated",bool(e.headers.get("cf-mitigated")),flush=True)
+                  return e.code,b""
+              except Exception as e:
+                  print("GET failed",path,type(e).__name__,flush=True)
+                  return 0,b""
+          if not token:
+              sys.exit("OWNER_API_TOKEN missing; cannot authenticate")
+          if not booleans["WORKER_URL_CORRECT"]:
+              sys.exit("Configured worker URL differs from pinned known production endpoint; no authorized request made")
+          path="/api/admin/revision/supply-daily"
+          anonymous,_=fetch(path)
+          if anonymous!=401:
+              sys.exit("Anonymous admin GET should be rejected 401; no authorized request made")
+          status,body=fetch(path,authorized=True)
+          if status!=200:
+              sys.exit("Authorized revision GET did not return 200")
+          try:
+              h=json.loads(body).get("hash")
+          except Exception:
+              sys.exit("Authorized revision response was not valid JSON")
+          if not isinstance(h,str) or not re.fullmatch(r"[a-f0-9]{64}",h):
+              sys.exit("Authorized revision returned malformed hash")
+          status,public=fetch("/data/supply-daily.json")
+          if status!=200:
+              sys.exit("Public supply GET not 200")
+          try:
+              rows=json.loads(public)["daily"]
+              frontier=rows[-1]["date"]
+          except Exception:
+              sys.exit("Public supply shape invalid")
+          if h!=hashlib.sha256(public).hexdigest() or h!=EXPECTED:
+              sys.exit("Admin revision does not match approved public Dec29 baseline; stop")
+          print("Authorized GET and public baseline match: anonymous 401, authorized 200, revision",h,"rows",len(rows),"frontier",frontier,flush=True)
+          PY
