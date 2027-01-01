@@ -5,6 +5,7 @@ name: Verify recent NEAR daily supply (staging)
 on:
   schedule:
     - cron: '23 9 * * *'
+    - cron: '47 12 * * *'
   workflow_dispatch:
     inputs:
       start:
@@ -36,6 +37,7 @@ concurrency:
 
 jobs:
   verify:
+    if: github.repository == 'ModestusOkoye/talvoryn' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
@@ -83,6 +85,41 @@ jobs:
           assert start<end<=today and (end-start).days==1, 'Only one fully elapsed UTC day'
           print('Verified collection window:',start,'to',end,'(exclusive)')
           PYCODE
+      - name: Prepare immutable day reservation before any archival request
+        if: steps.plan.outputs.mode == 'collect'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PYCODE'
+          import datetime as dt,json,os,pathlib
+          p=pathlib.Path("supply-reservation.json")
+          start=dt.date.fromisoformat(os.environ["START"])
+          end=dt.date.fromisoformat(os.environ["END"])
+          assert end-start==dt.timedelta(days=1)
+          p.write_text(json.dumps({"start":str(start),"end":str(end),"run_id":os.environ["GITHUB_RUN_ID"],"run_attempt":os.environ["GITHUB_RUN_ATTEMPT"],"head_sha":os.environ["GITHUB_SHA"]},sort_keys=True)+"\n")
+          PYCODE
+      - name: Reserve source-day durably before any archival request
+        id: reserve
+        if: steps.plan.outputs.mode == 'collect'
+        uses: actions/upload-artifact@v4
+        with:
+          name: near-supply-reservation-${{ steps.plan.outputs.start }}
+          path: supply-reservation.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: false
+      - name: Read back unique immutable reservation before archival requests
+        if: steps.plan.outputs.mode == 'collect'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESERVATION_ARTIFACT_ID: ${{ steps.reserve.outputs.artifact-id }}
+          RESERVATION_ARTIFACT_DIGEST: ${{ steps.reserve.outputs.artifact-digest }}
+        run: python scripts/supply_daily_plan.py verify-reservation
+      - name: Explain unresolved reserved source day
+        if: steps.plan.outputs.mode == 'hold'
+        run: |
+          echo "::error::Earlier collection admission exists without a verified stage. Inspect raw evidence and recover explicitly; no duplicate archival requests."
+          exit 1
       - name: Reconstruct and validate recent supply
         id: collect
         if: steps.plan.outputs.mode == 'collect'

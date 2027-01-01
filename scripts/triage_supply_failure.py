@@ -80,6 +80,78 @@ def classify(step, logs, probes):
         return ("Blockchain verification failed", "Inspect archival RPC consistency and validation artifacts; do not publish unverified data.")
     return ("Unclassified workflow failure", "Review the failed step and original run logs. No automated production repair is permitted.")
 
+# An intentional reservation hold is not a source failure. Keep the original
+# failed workflow conclusion, but do not probe or publish an incident for it.
+HOLD_STEP = "Explain unresolved reserved source day"
+PLAN_STEP = "Select earliest missing completed UTC day and stage decision (read only)"
+HOLD_SUCCESS_STEPS = (
+    "Set up job",
+    "Run actions/checkout@v4",
+    "Run actions/setup-python@v5",
+    "Check publication and recovery safeguards offline before production access",
+    "Test collector error handling",
+    PLAN_STEP,
+    "Post Run actions/checkout@v4",
+    "Complete job",
+)
+HOLD_SKIPPED_STEPS = (
+    "Post Run actions/setup-python@v5",  # Actual failed-run cleanup is skipped.
+    "Check keyless provider and UTC window before any archival requests",
+    "Prepare immutable day reservation before any archival request",
+    "Reserve source-day durably before any archival request",
+    "Read back unique immutable reservation before archival requests",
+    "Reconstruct and validate recent supply",
+    "Download exact prior validated stage (reuse only)",
+    "Independently revalidate reused stage without archival requests",
+    "Compare verified day to live frontier (read only)",
+    "Retain validated stage evidence",
+    "Retain partial or failed raw evidence separately",
+    "Publish verified days to Cloudflare D1 (only when explicitly enabled)",
+    "Explain inactive publishing",
+    "Diagnose Cloudflare access automatically after a failed publication",
+    "Retain automatic Cloudflare failure diagnostics",
+)
+
+def intentional_reservation_hold(workflow, jobs_response):
+    """Recognize only the exact main workflow's deliberate no-provider HOLD."""
+    if not isinstance(workflow, dict) or not isinstance(jobs_response, dict):
+        return False
+    repo = workflow.get("repository") or {}
+    head_repo = workflow.get("head_repository") or {}
+    if not isinstance(repo, dict) or not isinstance(head_repo, dict) or not isinstance(workflow.get("path"), str):
+        return False
+    if not (workflow.get("path", "").split("@")[0] == ".github/workflows/verify-supply-recent.yml"
+            and workflow.get("head_branch") == "main" and workflow.get("event") in ("schedule", "workflow_dispatch")
+            and workflow.get("status") == "completed" and workflow.get("conclusion") == "failure"
+            and repo.get("id") == head_repo.get("id") == 1457792167
+            and isinstance(workflow.get("head_sha"), str)
+            and re.fullmatch(r"[a-f0-9]{40}", workflow["head_sha"])):
+        return False
+    jobs = jobs_response.get("jobs")
+    if not (isinstance(jobs, list) and jobs_response.get("total_count") == len(jobs) == 1):
+        return False
+    job = jobs[0]
+    if not isinstance(job, dict):
+        return False
+    if not (job.get("name") == "verify" and job.get("status") == "completed"
+            and job.get("conclusion") == "failure" and job.get("head_sha") == workflow["head_sha"]):
+        return False
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str) for s in steps):
+        return False
+    conclusions = {s["name"]: s.get("conclusion") for s in steps}
+    expected = {**{name: "success" for name in HOLD_SUCCESS_STEPS},
+                HOLD_STEP: "failure", **{name: "skipped" for name in HOLD_SKIPPED_STEPS}}
+    return len(conclusions) == len(steps) and conclusions == expected
+
+def retain_intentional_hold(run_id):
+    summary = {"run_id": run_id, "status": "held_reserved_no_collection",
+               "failed_step": HOLD_STEP, "collection_attempted": False,
+               "publication_attempted": False, "public_issue_created": False,
+               "public_issue_updated": False}
+    Path("supply-incident-triage.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
 def run():
     if not REPO or not TOKEN:
         sys.exit("Repository or GitHub token missing")
@@ -99,7 +171,11 @@ def run():
     if workflow.get("conclusion") != "failure":
         print("Run is not failed; nothing to triage")
         return
-    jobs = api(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", [])
+    jobs_response = api(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100")
+    if intentional_reservation_hold(workflow, jobs_response):
+        retain_intentional_hold(run_id)
+        return
+    jobs = jobs_response.get("jobs", [])
     failures = [(job, step) for job in jobs for step in job.get("steps", [])
                 if step.get("conclusion") == "failure"]
     step = failures[0][1]["name"] if failures else "Unknown failed step"

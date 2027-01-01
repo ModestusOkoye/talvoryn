@@ -96,13 +96,58 @@ def select_stage(api, repository_id, start, now):
             valid.append((a["id"],rid))
     return max(valid) if valid else None
 
-def choose_mode(window, stage, reuse, auto_reuse=False):
+def reservation_exists(api, start):
+    """Any exact reservation means collection was admitted; never auto-retry unresolved evidence."""
+    name="near-supply-reservation-"+start
+    response=api("/actions/artifacts?"+urllib.parse.urlencode({"name":name,"per_page":100}))
+    artifacts=response.get("artifacts")
+    require(isinstance(artifacts,list) and response.get("total_count")==len(artifacts),
+            "incomplete reservation metadata; refuse collection")
+    require(all(isinstance(a,dict) and a.get("name")==name for a in artifacts),
+            "unexpected reservation metadata; refuse collection")
+    return bool(artifacts)
+
+def verify_reservation(api, env, now=None):
+    """Collection can start only once the durable admission marker is independently visible."""
+    aid=int(env["RESERVATION_ARTIFACT_ID"])
+    name="near-supply-reservation-"+parse_day(env["START"]).isoformat()
+    digest=env["RESERVATION_ARTIFACT_DIGEST"]
+    require(aid>0 and re.fullmatch(r"[a-f0-9]{64}",digest),"invalid reservation upload receipt")
+    a=api(f"/actions/artifacts/{aid}")
+    wr=a.get("workflow_run") or {}
+    now=now or dt.datetime.now(UTC)
+    try:expires=dt.datetime.fromisoformat(a["expires_at"].replace("Z","+00:00"))
+    except (KeyError,AttributeError,ValueError):raise ValueError("reservation expiry not verified")
+    require(expires>=now+dt.timedelta(days=7) and isinstance(a.get("size_in_bytes"),int) and
+            0<a["size_in_bytes"]<=4096,"reservation retention/size inadequate")
+    rid=int(env["GITHUB_REPOSITORY_ID"])
+    require(a.get("id")==aid and a.get("name")==name and a.get("digest")=="sha256:"+digest and
+            a.get("expired") is False and wr.get("id")==int(env["GITHUB_RUN_ID"]) and
+            wr.get("repository_id")==rid and wr.get("head_repository_id")==rid and
+            wr.get("head_branch")=="main" and wr.get("head_sha")==env["GITHUB_SHA"],
+            "reservation readback identity/digest mismatch")
+    response=api("/actions/artifacts?"+urllib.parse.urlencode({"name":name,"per_page":100}))
+    records=response.get("artifacts")
+    require(isinstance(records,list) and response.get("total_count")==len(records)==1 and
+            records[0].get("id")==aid and records[0].get("name")==name and
+            records[0].get("digest")=="sha256:"+digest,
+            "unique reservation is not visible in exact-day list; refuse archival collection")
+
+def run_verify_reservation():
+    admit_event(os.environ)
+    token=os.environ["GH_TOKEN"]
+    require(bool(token),"GitHub read-only metadata token missing")
+    repo=os.environ["GITHUB_REPOSITORY"]
+    verify_reservation(lambda path:get_json("https://api.github.com/repos/"+repo+path,token),os.environ)
+    print("Verified unique immutable reservation before archival requests",flush=True)
+
+def choose_mode(window, stage, reuse, auto_reuse=False, reserved=False):
     if window is None:
         return "skip"
     if stage:
         return "reuse" if reuse or auto_reuse else "skip"
     require(not reuse, "no validated unexpired stage for requested recovery; do not recollect")
-    return "collect"
+    return "hold" if reserved else "collect"
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs): return None
@@ -117,13 +162,25 @@ def get_json(url,token=None):
     except Exception as e:
         raise RuntimeError(f"Read-only metadata check failed: {type(e).__name__}; no provider requests") from None
 
+def admit_event(env):
+    require(env.get("GITHUB_REPOSITORY")=="ModestusOkoye/talvoryn" and
+            env.get("GITHUB_REPOSITORY_ID")=="1457792167" and
+            env.get("GITHUB_REF")=="refs/heads/main" and
+            env.get("GITHUB_EVENT_NAME") in ("schedule","workflow_dispatch"),
+            "only approved default-main repository workflow may select collection")
+
+def require_recent_gap(window,today):
+    require((today-parse_day(window[0])).days<=6,"stale gap needs reviewed recovery")
+
 def run_plan():
+    admit_event(os.environ)
     today=dt.datetime.now(UTC).date()
     live=get_json(WORKER+"/data/supply-daily.json")
     window=next_window(live,today,os.getenv("REQUEST_START",""),os.getenv("REQUEST_END",""))
     reuse=os.getenv("REUSE_VALIDATED_STAGE","").lower()=="true"
     auto_reuse=os.getenv("AUTO_REUSE_VALIDATED_STAGE","").lower()=="true"
     stage=None
+    reserved=False
     if window:
         repo=os.environ["GITHUB_REPOSITORY"]
         require(repo=="ModestusOkoye/talvoryn","unexpected GitHub repository")
@@ -131,7 +188,11 @@ def run_plan():
         require(bool(token),"GitHub read-only metadata token missing")
         api=lambda path:get_json("https://api.github.com/repos/"+repo+path,token)
         stage=select_stage(api,int(os.environ["GITHUB_REPOSITORY_ID"]),window[0],dt.datetime.now(UTC))
-    mode=choose_mode(window,stage,reuse,auto_reuse)
+        if stage is None:
+            # Reservation retained 30d; never auto-collect a gap beyond 6 UTC days.
+            require_recent_gap(window,today)
+            reserved=reservation_exists(api,window[0])
+    mode=choose_mode(window,stage,reuse,auto_reuse,reserved)
     start,end=window or ("","")
     print("Daily plan:",mode,"window",start,end,"validated prior artifact",stage or "none",flush=True)
     with open(os.environ["GITHUB_OUTPUT"],"a") as out:
@@ -174,8 +235,9 @@ def restore_stage(folder,start,end,destination):
 if __name__=="__main__":
     try:
         if len(sys.argv)==2 and sys.argv[1]=="plan":run_plan()
+        elif len(sys.argv)==2 and sys.argv[1]=="verify-reservation":run_verify_reservation()
         elif len(sys.argv)==6 and sys.argv[1]=="restore":restore_stage(*sys.argv[2:])
-        else: raise ValueError("usage: supply_daily_plan.py plan | restore FOLDER START END DEST")
+        else: raise ValueError("usage: supply_daily_plan.py plan | verify-reservation | restore FOLDER START END DEST")
     except (ValueError,RuntimeError,KeyError,TypeError) as error:
         print("SAFE DAILY PLAN/RESTORE REFUSED:",str(error) if isinstance(error,(ValueError,RuntimeError)) else type(error).__name__,file=sys.stderr)
         sys.exit(1)

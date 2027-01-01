@@ -2,7 +2,7 @@
 """Offline schedule, frontier, failed-run and exact stage-selection guards."""
 import datetime as dt
 import unittest
-from supply_daily_plan import next_window, select_stage, choose_mode, artifact_name, WORKFLOW, STEP_COLLECT, STEP_COMPARE, STEP_RETAIN
+from supply_daily_plan import verify_reservation, reservation_exists, admit_event, require_recent_gap, next_window, select_stage, choose_mode, artifact_name, WORKFLOW, STEP_COLLECT, STEP_COMPARE, STEP_RETAIN
 
 TODAY=dt.date(2026,12,31)
 NOW=dt.datetime(2026,12,31,9,23,tzinfo=dt.timezone.utc)
@@ -78,5 +78,45 @@ class StageTests(unittest.TestCase):
         with self.assertRaises(ValueError):choose_mode((START,"2026-12-31"),None,True)
     def test_no_gap_skip(self):self.assertEqual(choose_mode(None,None,False),"skip")
     def test_no_stage_collect(self):self.assertEqual(choose_mode((START,"2026-12-31"),None,False),"collect")
+
+
+class ReservationSafety(unittest.TestCase):
+    WINDOW=("2027-01-01","2027-01-02")
+    def test_late_primary_and_backup_serialized(self):
+        # Both share one GitHub concurrency group. First observes no marker;
+        # second begins only after marker and either stage or partial failure.
+        w=self.WINDOW
+        self.assertEqual(choose_mode(w,None,False,False,False),"collect")
+        self.assertEqual(choose_mode(w,None,False,False,True),"hold")
+        self.assertEqual(choose_mode(w,(1,2),False,False,True),"skip")
+        self.assertEqual(choose_mode(w,(1,2),False,True,True),"reuse")
+        self.assertEqual(choose_mode(None,None,False,False,True),"skip")
+        with self.assertRaises(ValueError):choose_mode(w,None,True,False,True)
+    def test_reservation_metadata(self):
+        name="near-supply-reservation-2027-01-01"
+        self.assertTrue(reservation_exists(lambda _:{"total_count":1,"artifacts":[{"name":name,"expired":True}]},"2027-01-01"))
+        self.assertFalse(reservation_exists(lambda _:{"total_count":0,"artifacts":[]},"2027-01-01"))
+        for data in [{"total_count":1,"artifacts":[]},{"total_count":1,"artifacts":[{"name":"other"}]},{}]:
+            with self.assertRaises(ValueError):reservation_exists(lambda _:data,"2027-01-01")
+    def test_expiration_cutoff(self):
+        require_recent_gap(self.WINDOW,dt.date(2027,1,7))
+        with self.assertRaises(ValueError):require_recent_gap(self.WINDOW,dt.date(2027,1,8))
+    def test_readback_before_provider(self):
+        env={"START":"2027-01-01","RESERVATION_ARTIFACT_ID":"1","RESERVATION_ARTIFACT_DIGEST":"a"*64,"GITHUB_REPOSITORY_ID":"1457792167","GITHUB_RUN_ID":"2","GITHUB_SHA":"b"*40}
+        marker={"id":1,"name":"near-supply-reservation-2027-01-01","digest":"sha256:"+"a"*64,"expires_at":"2027-01-31T09:23:00Z","size_in_bytes":350,"expired":False,"workflow_run":{"id":2,"repository_id":1457792167,"head_repository_id":1457792167,"head_branch":"main","head_sha":"b"*40}}
+        def api(path): return marker if path=="/actions/artifacts/1" else {"total_count":1,"artifacts":[marker]}
+        now=dt.datetime(2027,1,2,tzinfo=dt.timezone.utc)
+        verify_reservation(api,env,now)
+        for records in [[],[marker,marker],[dict(marker,digest="bad")]]:
+            with self.assertRaises(ValueError):
+                verify_reservation(lambda path:marker if path=="/actions/artifacts/1" else {"total_count":len(records),"artifacts":records},env,now)
+        with self.assertRaises(ValueError):verify_reservation(lambda _:dict(marker,expired=True),env,now)
+        with self.assertRaises(ValueError):verify_reservation(lambda _:dict(marker,expires_at="2027-01-03T00:00:00Z"),env,now)
+    def test_main_only_admission(self):
+        env={"GITHUB_REPOSITORY":"ModestusOkoye/talvoryn","GITHUB_REPOSITORY_ID":"1457792167","GITHUB_REF":"refs/heads/main","GITHUB_EVENT_NAME":"schedule"}
+        admit_event(env)
+        admit_event(dict(env,GITHUB_EVENT_NAME="workflow_dispatch"))
+        for changes in [{"GITHUB_REPOSITORY":"other/talvoryn"},{"GITHUB_REPOSITORY_ID":"1"},{"GITHUB_REF":"refs/heads/recovery/2027-01-01"},{"GITHUB_EVENT_NAME":"create"},{"GITHUB_EVENT_NAME":"push"},{"GITHUB_EVENT_NAME":"issues"}]:
+            with self.assertRaises(ValueError):admit_event(dict(env,**changes))
 
 if __name__=="__main__":unittest.main(verbosity=2)
